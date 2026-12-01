@@ -103,11 +103,9 @@ jobs:
           provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          labels: 'org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
-
+          labels: |
+            org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
             org.opencontainers.image.revision=${{ steps.image-version.outputs.revision }}
-
-            '
       - name: Smoke exact OCI archive natively
         run: python3 scripts/smoke_release_container.py --root .
       - name: Verify and stage versioned release assets
