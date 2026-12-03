@@ -15,7 +15,7 @@ permissions: {}
 jobs:
   request-review:
     if: github.event.repository.private == false
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coderabbit-review-reusable.yml@2477ebb85d0eaa3af219563aeee8ad8b68fa73fa # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/coderabbit-review-reusable.yml@56c460628c0dd15f8cf57fbbeb3b7885ce596374 # main
     with:
       pull-request-number: ${{ inputs.pull-request-number || '' }}
     secrets:
