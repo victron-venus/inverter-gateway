@@ -248,6 +248,25 @@ def whiteout_target(leaf, parent):
     return (parent + "/" if parent else "") + leaf[4:]
 
 
+def whiteout_state(entry, leaf, parent):
+    """Validate one whiteout and report whether it hides the target path."""
+    need(entry.isreg() and entry.size == 0, "Invalid whiteout entry")
+    removed = whiteout_target(leaf, parent)
+    return removed == TARGET or removed in ANCESTORS or removed == ""
+
+
+def target_entry(tar, entry):
+    """Validate the target binary member and return its staged identity."""
+    need(
+        entry.isreg() and 64 <= entry.size <= MAX_NATIVE,
+        "Target binary must be bounded regular ELF",
+    )
+    data = tar.extractfile(entry).read(MAX_NATIVE + 1)
+    need(len(data) == entry.size, "Truncated target binary")
+    elf_header(data)
+    return {"size": entry.size, "sha256": sha(data), "mode": entry.mode}
+
+
 def layer_state(tar, seen, total):
     """Inspect one layer, returning its target replacement and whiteout state."""
     replacement = None
@@ -263,22 +282,12 @@ def layer_state(tar, seen, total):
         need(total <= MAX_ROOTFS, "Layer member bytes exceed bound")
         parent, _, leaf = name.rpartition("/")
         if leaf.startswith(".wh."):
-            need(entry.isreg() and entry.size == 0, "Invalid whiteout entry")
-            removed = whiteout_target(leaf, parent)
-            if removed == TARGET or removed in ANCESTORS or removed == "":
-                removes_lower = True
+            removes_lower |= whiteout_state(entry, leaf, parent)
             continue
         if name in ANCESTORS and not entry.isdir():
             raise ValueError("Target ancestor is not a real directory")
         if name == TARGET:
-            need(
-                entry.isreg() and 64 <= entry.size <= MAX_NATIVE,
-                "Target binary must be bounded regular ELF",
-            )
-            data = tar.extractfile(entry).read(MAX_NATIVE + 1)
-            need(len(data) == entry.size, "Truncated target binary")
-            elf_header(data)
-            replacement = {"size": entry.size, "sha256": sha(data), "mode": entry.mode}
+            replacement = target_entry(tar, entry)
     return replacement, removes_lower, total
 
 
