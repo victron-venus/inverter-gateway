@@ -757,20 +757,20 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
             "Original OCI changed during smoke",
         )
         phase = "verified"
-    except BaseException as error:  # noqa: BLE001 - cleanup and persist even on interruption; re-raise below
+    except BaseException as error:  # NOSONAR(S5754) - cleanup and persist even on interruption; re-raise below
         failure = error
     finally:
         try:
             container_cleanup = cleanup_container(
                 cli, name, container_id, image_id, plan_hash
             )
-        except BaseException as error:  # noqa: BLE001 - cleanup and persist even on interruption; re-raise below
+        except BaseException as error:  # NOSONAR(S5754) - cleanup and persist even on interruption; re-raise below
             container_cleanup = {"status": "failed", "error": str(error)[:1000]}
             if failure is None:
                 failure = error
         try:
             image_cleanup = cleanup_image(cli, tag, image_id, preexisting, imported)
-        except BaseException as error:  # noqa: BLE001 - cleanup and persist even on interruption; re-raise below
+        except BaseException as error:  # NOSONAR(S5754) - cleanup and persist even on interruption; re-raise below
             image_cleanup = {"status": "failed", "error": str(error)[:1000]}
             if failure is None:
                 failure = error
