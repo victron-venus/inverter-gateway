@@ -19,3 +19,5 @@ release-assets/
 /fuzz/artifacts/
 /fuzz/coverage/
 A*S.md
+
+AGENTS.md
