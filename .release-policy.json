@@ -80,7 +80,7 @@
   "release_notes": "CHANGELOG.md",
   "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
   "fuzzing": {
-    "toolkit_ref": "eb695966f8ca9059cdc4ad42fa81cb4c52672866"
+    "toolkit_ref": "815827a27674ca813f66757fbdba2ac60e729e26"
   },
   "change_scope": {
     "documentation_paths": [
