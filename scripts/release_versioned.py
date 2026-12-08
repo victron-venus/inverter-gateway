@@ -538,13 +538,11 @@ def candidate_provenance(
     )
 
 
-def prepare(args: argparse.Namespace) -> dict[str, object]:
-    """Freeze one durable plan before any platform build consumes version files."""
-    inputs = event_inputs()
-    channel: object
+def prepare_channel(inputs: dict[str, object]) -> str:
+    """Select the event's fixed channel and reject unenabled manual channels."""
     kind = os.environ.get("GITHUB_EVENT_NAME")
     if kind == "schedule":
-        channel = "nightly"
+        channel: object = "nightly"
     elif kind == "push":
         channel = "beta"
     else:
@@ -552,12 +550,25 @@ def prepare(args: argparse.Namespace) -> dict[str, object]:
     rc.require(
         channel in {"nightly", "beta", "rc", "stable"}, "Invalid release channel"
     )
-    channel = cast(str, channel)
     if kind == "workflow_dispatch" and channel != "nightly":
         rc.require(
             os.environ.get("PUBLICATION_ENABLED") == "true",
             "Release channels are not enabled",
         )
+    return cast(str, channel)
+
+
+def accepted_promotion(candidate: dict[str, object]) -> object:
+    """Read the promotion mode pinned by the accepted RC's own policy."""
+    policy = cast(dict[str, object], cast(dict[str, object], candidate["source_policy"])["data"])
+    return cast(dict[str, object], policy.get("versioning", {})).get("promotion")
+
+
+def prepare(args: argparse.Namespace) -> dict[str, object]:
+    """Freeze one durable plan before any platform build consumes version files."""
+    inputs = event_inputs()
+    kind = os.environ.get("GITHUB_EVENT_NAME")
+    channel = prepare_channel(inputs)
     gh = StateGitHub(args.repo)
     info, run, snapshot = context(gh, channel)
     policy = cast(dict[str, object], snapshot["data"])
@@ -579,14 +590,7 @@ def prepare(args: argparse.Namespace) -> dict[str, object]:
             == "promote-bytes"
         ):
             rc.require(
-                cast(
-                    dict[str, object],
-                    cast(
-                        dict[str, object],
-                        cast(dict[str, object], candidate["source_policy"])["data"],
-                    ).get("versioning", {}),
-                ).get("promotion")
-                != "final-build",
+                accepted_promotion(candidate) != "final-build",
                 "A final-build RC cannot be promoted unchanged",
             )
             return {
@@ -698,6 +702,51 @@ def fuzz_manifest_fields(
     }
 
 
+def reused_nightly(
+    gh: StateGitHub, info: dict[str, object], run: dict[str, object],
+    snapshot: dict[str, object], plan: dict[str, object], channel: str,
+) -> dict[str, object] | None:
+    """Reuse a qualified same-input nightly release instead of rebuilding it."""
+    if channel != "nightly" or run["event"] != "schedule":
+        return None
+    reused = scheduled_reuse(
+        gh, info, run, snapshot, cast(str, plan["base_version"])
+    )
+    if not reused:
+        return None
+    return {
+        "status": "reused",
+        "tag": reused,
+        "reason": (
+            "Qualified same-input release; fresh nightly checks and builds passed"
+        ),
+    }
+
+
+def verify_stable_publish(
+    gh: StateGitHub, plan: dict[str, object], info: dict[str, object],
+    run: dict[str, object],
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    """Require a final-build RC at the same source and base before publishing."""
+    rc.require(
+        plan["promotion"] == "final-build",
+        "Stable build must explicitly select final-build",
+    )
+    rc.require_reviewers(gh)
+    candidate, parent = verified_rc(gh, event_inputs().get("rc_tag"), info, run)
+    rc.require(
+        candidate["source_sha"] == cast(str, plan["source_sha"])
+        and candidate["version"] == cast(str, plan["base_version"]),
+        "Final build differs from the accepted RC source/base",
+    )
+    rc.require(
+        cast(dict[str, object], candidate.get("version_plan", {})).get("promotion")
+        == "final-build",
+        "Accepted RC does not permit a final rebuild",
+    )
+    return candidate, parent
+
+
 # Keep the immutable evidence and final public mutation in the same operation.
 # pylint: disable-next=too-many-locals
 def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
@@ -708,24 +757,9 @@ def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
     info, run, snapshot = context(gh, channel, gate=True)
     policy = cast(dict[str, object], snapshot["data"])
     version_plan.validate_plan(plan, policy, cast(str, run["head_sha"]))
-    parent = None
-    if channel == "stable":
-        rc.require(
-            plan["promotion"] == "final-build",
-            "Stable build must explicitly select final-build",
-        )
-        rc.require_reviewers(gh)
-        candidate, parent = verified_rc(gh, event_inputs().get("rc_tag"), info, run)
-        rc.require(
-            candidate["source_sha"] == cast(str, plan["source_sha"])
-            and candidate["version"] == cast(str, plan["base_version"]),
-            "Final build differs from the accepted RC source/base",
-        )
-        rc.require(
-            cast(dict[str, object], candidate.get("version_plan", {})).get("promotion")
-            == "final-build",
-            "Accepted RC does not permit a final rebuild",
-        )
+    candidate, parent = (
+        verify_stable_publish(gh, plan, info, run) if channel == "stable" else ({}, None)
+    )
     verify_reservation(gh, plan, cast(int, run["id"]), parent)
     rc.ensure_absent(gh, cast(str, plan["tag"]))
     if channel in {"beta", "rc"}:
@@ -783,18 +817,9 @@ def publish_versioned(args: argparse.Namespace) -> dict[str, object]:
         if superseded:
             return superseded
         rc.check_workflow_publication(gh, cast(str, plan["source_sha"]))
-        if channel == "nightly" and run["event"] == "schedule":
-            reused = scheduled_reuse(
-                gh, info, run, snapshot, cast(str, plan["base_version"])
-            )
-            if reused:
-                return {
-                    "status": "reused",
-                    "tag": reused,
-                    "reason": (
-                        "Qualified same-input release; fresh nightly checks and builds passed"
-                    ),
-                }
+        reused = reused_nightly(gh, info, run, snapshot, plan, channel)
+        if reused:
+            return reused
         body = rc.release_notes(
             gh,
             cast(str, plan["tag"]),
