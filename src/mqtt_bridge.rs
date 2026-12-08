@@ -624,9 +624,113 @@ mod tests {
         assert!(mqtt_ca_roots(include_bytes!("../tests/fixtures/rsa-2048-cert.pem")).is_ok());
     }
 
+    async fn accept_connect(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if matches!(read_packet(&mut socket).await, Ok((0x10, _))) {
+                    break socket;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn request_alarm_silence(
+        command_tx: &tokio::sync::mpsc::UnboundedSender<crate::state::CommandRequest>,
+    ) {
+        command_tx
+            .send(
+                (
+                    "W/test/vebus/0/Alarm".into(),
+                    "{\"SilenceAlarm\":\"1\"}".into(),
+                )
+                    .into(),
+            )
+            .unwrap();
+    }
+
+    async fn bridge_subscriptions(
+        socket: &mut tokio::net::TcpStream,
+        command_tx: &tokio::sync::mpsc::UnboundedSender<crate::state::CommandRequest>,
+        round: usize,
+    ) -> bool {
+        use tokio::io::AsyncWriteExt;
+
+        let mut subscriptions = 0;
+        let mut command = false;
+        let mut keepalive = false;
+        let mut override_subscribed = false;
+        while subscriptions < 15 || !command || !keepalive {
+            let (header, body) = read_packet(socket).await.unwrap();
+            match header {
+                0x82 => {
+                    assert_eq!(*body.last().unwrap(), 1);
+                    let len = usize::from(u16::from_be_bytes([body[2], body[3]]));
+                    override_subscribed |= &body[4..4 + len] == b"inverter/setpoint_override";
+                    subscriptions += 1;
+                    if subscriptions == 1 && round == 0 {
+                        request_alarm_silence(command_tx);
+                    }
+                    socket
+                        .write_all(&[0x90, 3, body[0], body[1], 1])
+                        .await
+                        .unwrap();
+                }
+                0x30 | 0x32 => {
+                    let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let topic = std::str::from_utf8(&body[2..2 + len]).unwrap();
+                    if header == 0x32 {
+                        assert_eq!(topic, "W/test/vebus/0/Alarm");
+                        assert_eq!(&body[4 + len..], b"{\"SilenceAlarm\":\"1\"}");
+                        socket
+                            .write_all(&[0x40, 2, body[2 + len], body[3 + len]])
+                            .await
+                            .unwrap();
+                        command = true;
+                    } else {
+                        assert_eq!(topic, "R/test/keepalive");
+                        assert_eq!(body.len(), 2 + len);
+                        keepalive = true;
+                    }
+                }
+                other => panic!("Unexpected MQTT packet {other:x}"),
+            }
+        }
+        assert!(override_subscribed);
+        override_subscribed
+    }
+
+    async fn send_publish(
+        socket: &mut tokio::net::TcpStream,
+        header: u8,
+        topic: &[u8],
+        payload: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut packet = vec![header, (2 + topic.len() + payload.len()) as u8];
+        packet.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        packet.extend_from_slice(topic);
+        packet.extend_from_slice(payload);
+        socket.write_all(&packet).await.unwrap();
+    }
+
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn small_outbound_queue_keeps_polling_and_shuts_down() {
         use tokio::io::AsyncWriteExt;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let opts = MqttOptions::new(
             "queue-test",
@@ -648,69 +752,12 @@ mod tests {
         ));
         let mut traffic_ok = true;
         for round in 0..2 {
-            let mut socket = tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    if matches!(read_packet(&mut socket).await, Ok((0x10, _))) {
-                        break socket;
-                    }
-                }
-            })
-            .await
-            .unwrap();
+            let mut socket = accept_connect(&listener).await;
             socket.write_all(&[0x20, 2, 0, 0]).await.unwrap();
-            let traffic = tokio::time::timeout(Duration::from_secs(2), async {
-                let mut subscriptions = 0;
-                let mut command = false;
-                let mut keepalive = false;
-                let mut override_subscribed = false;
-                while subscriptions < 15 || !command || !keepalive {
-                    let (header, body) = read_packet(&mut socket).await.unwrap();
-                    match header {
-                        0x82 => {
-                            assert_eq!(*body.last().unwrap(), 1);
-                            let len = usize::from(u16::from_be_bytes([body[2], body[3]]));
-                            override_subscribed |=
-                                &body[4..4 + len] == b"inverter/setpoint_override";
-                            subscriptions += 1;
-                            if subscriptions == 1 && round == 0 {
-                                command_tx
-                                    .send(
-                                        (
-                                            "W/test/vebus/0/Alarm".into(),
-                                            "{\"SilenceAlarm\":\"1\"}".into(),
-                                        )
-                                            .into(),
-                                    )
-                                    .unwrap();
-                            }
-                            socket
-                                .write_all(&[0x90, 3, body[0], body[1], 1])
-                                .await
-                                .unwrap();
-                        }
-                        0x30 | 0x32 => {
-                            let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-                            let topic = std::str::from_utf8(&body[2..2 + len]).unwrap();
-                            if header == 0x32 {
-                                assert_eq!(topic, "W/test/vebus/0/Alarm");
-                                assert_eq!(&body[4 + len..], b"{\"SilenceAlarm\":\"1\"}");
-                                socket
-                                    .write_all(&[0x40, 2, body[2 + len], body[3 + len]])
-                                    .await
-                                    .unwrap();
-                                command = true;
-                            } else {
-                                assert_eq!(topic, "R/test/keepalive");
-                                assert_eq!(body.len(), 2 + len);
-                                keepalive = true;
-                            }
-                        }
-                        other => panic!("Unexpected MQTT packet {other:x}"),
-                    }
-                }
-                assert!(override_subscribed);
-            })
+            let traffic = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge_subscriptions(&mut socket, &command_tx, round),
+            )
             .await;
             traffic_ok &= traffic.is_ok();
             if !traffic_ok {
@@ -719,103 +766,65 @@ mod tests {
             // ConnAck alone cannot revive values retained from the previous session.
             assert!(shared.is_connected());
             assert!(shared.snapshot().is_none());
-            let topic = b"N/test/battery/0/Dc/0/Voltage";
             let payload = format!("{{\"value\":{}}}", 52 - round);
-            let mut packet = vec![0x30, (2 + topic.len() + payload.len()) as u8];
-            packet.extend_from_slice(&(topic.len() as u16).to_be_bytes());
-            packet.extend_from_slice(topic);
-            packet.extend_from_slice(payload.as_bytes());
-            socket.write_all(&packet).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while shared.snapshot().is_none() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            send_publish(
+                &mut socket,
+                0x30,
+                b"N/test/battery/0/Dc/0/Voltage",
+                payload.as_bytes(),
+            )
+            .await;
+            wait_until(|| shared.snapshot().is_some()).await;
             assert_eq!(
                 shared.snapshot().unwrap().battery["0/Dc/0/Voltage"],
                 52 - round
             );
             // The retained daemon envelope is independent of N/<portal> leaves.
-            let topic = b"inverter/state";
-            let payload = b"{\"booleans\":{\"only_charging\":true}}";
-            let mut packet = vec![0x31, (2 + topic.len() + payload.len()) as u8];
-            packet.extend_from_slice(&(topic.len() as u16).to_be_bytes());
-            packet.extend_from_slice(topic);
-            packet.extend_from_slice(payload);
-            socket.write_all(&packet).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while shared.snapshot().unwrap().inverter.is_none() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            send_publish(
+                &mut socket,
+                0x31,
+                b"inverter/state",
+                b"{\"booleans\":{\"only_charging\":true}}",
+            )
+            .await;
+            wait_until(|| shared.snapshot().unwrap().inverter.is_some()).await;
             assert_eq!(
                 shared.snapshot().unwrap().inverter.unwrap()["booleans"]["only_charging"],
                 true
             );
             // A dedicated retained acknowledgement is visible without waiting
             // for another full inverter/state publication.
-            let topic = b"inverter/setpoint_override";
-            let payload = b"{\"value\":-25,\"last_error\":null,\"request_id\":\"test\"}";
-            let mut packet = vec![0x31, (2 + topic.len() + payload.len()) as u8];
-            packet.extend_from_slice(&(topic.len() as u16).to_be_bytes());
-            packet.extend_from_slice(topic);
-            packet.extend_from_slice(payload);
-            socket.write_all(&packet).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while shared.snapshot().unwrap().inverter.unwrap()["setpoint_override"]
-                    ["request_id"]
-                    != "test"
-                {
-                    tokio::task::yield_now().await;
-                }
+            send_publish(
+                &mut socket,
+                0x31,
+                b"inverter/setpoint_override",
+                b"{\"value\":-25,\"last_error\":null,\"request_id\":\"test\"}",
+            )
+            .await;
+            wait_until(|| {
+                shared.snapshot().unwrap().inverter.unwrap()["setpoint_override"]["request_id"]
+                    == "test"
             })
-            .await
-            .unwrap();
+            .await;
             assert_eq!(
                 shared.snapshot().unwrap().inverter.unwrap()["setpoint_override"]["request_id"],
                 "test"
             );
             // A malformed dedicated ACK invalidates the previous status;
             // it cannot leave an old acknowledgement available to clients.
-            let payload = b"{}";
-            let mut packet = vec![0x31, (2 + topic.len() + payload.len()) as u8];
-            packet.extend_from_slice(&(topic.len() as u16).to_be_bytes());
-            packet.extend_from_slice(topic);
-            packet.extend_from_slice(payload);
-            socket.write_all(&packet).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while !shared.snapshot().unwrap().inverter.unwrap()["setpoint_override"].is_null() {
-                    tokio::task::yield_now().await;
-                }
+            send_publish(&mut socket, 0x31, b"inverter/setpoint_override", b"{}").await;
+            wait_until(|| {
+                shared.snapshot().unwrap().inverter.unwrap()["setpoint_override"].is_null()
             })
-            .await
-            .unwrap();
+            .await;
             if round == 0 {
                 drop(socket);
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    while shared.is_connected() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
+                wait_until(|| !shared.is_connected()).await;
                 assert!(shared.snapshot().is_none());
                 assert!(shared.subscribe().is_none());
                 // This request arrives during the reconnect delay and must
                 // survive until the replacement broker connection is ready.
-                command_tx
-                    .send(
-                        (
-                            "W/test/vebus/0/Alarm".into(),
-                            "{\"SilenceAlarm\":\"1\"}".into(),
-                        )
-                            .into(),
-                    )
-                    .unwrap();
+                request_alarm_silence(&command_tx);
             }
         }
         shutdown_tx.send(()).unwrap();

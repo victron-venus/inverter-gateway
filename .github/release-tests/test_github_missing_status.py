@@ -259,9 +259,10 @@ class RealGitHubCLITests(unittest.TestCase):
                         self.subTest(path=path),
                         patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": ""}),
                         patch.object(rc.subprocess, "run", side_effect=local_run) as run,
-                        self.assertRaises(rc.GitHubError) as error,
                     ):
-                        rc.GitHub("example/project").pages("releases")
+                        gh = rc.GitHub("example/project")
+                        with self.assertRaises(rc.GitHubError) as error:
+                            gh.pages("releases")
                     self.assertFalse(error.exception.not_found)
                     run.assert_called_once()
                 # Only paginated API metadata is normalized by gh; manifests and

@@ -48,7 +48,7 @@ class WholeReadRecoveryTests(unittest.TestCase):
 
             def assert_released(*_args):
                 gc.collect()
-                self.assertTrue(previous[0]() is None, "failed stdout is still retained")
+                self.assertIsNone(previous[0](), "failed stdout is still retained")
 
             def capture(*_args, **_kwargs):
                 if previous:

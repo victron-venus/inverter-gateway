@@ -1792,6 +1792,15 @@ def _write_input_evidence(root, output_path, policy, plan, result):
     )
 
 
+def _cli_input(root: Path, value: Path) -> Path:
+    """Confine a CLI input name to the checkout before reading its bytes."""
+    require(
+        not value.is_absolute(),
+        "CLI input paths must stay inside the checkout",
+    )
+    return _path(root, value.as_posix())
+
+
 def main(argv=None):  # pylint: disable=too-many-locals
     """Apply or check a frozen plan without allocating release identity."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -1815,17 +1824,11 @@ def main(argv=None):  # pylint: disable=too-many-locals
     options = parser.parse_args(args)
     try:
         root = options.root.resolve(strict=True)
-        policy_path = (
-            options.policy if options.policy.is_absolute() else root / options.policy
-        )
-        policy = json.loads(policy_path.read_bytes())
+        policy = json.loads(_cli_input(root, options.policy).read_bytes())
         if options.command == "check-base":
             result = check_base_versions(root, policy, options.version)
         else:
-            plan_path = (
-                options.plan if options.plan.is_absolute() else root / options.plan
-            )
-            plan = json.loads(plan_path.read_bytes())
+            plan = json.loads(_cli_input(root, options.plan).read_bytes())
             validate_plan(plan, policy)
             verify_checkout(root, policy, plan)
             result = sync_versions(root, policy, plan, check=options.check)
