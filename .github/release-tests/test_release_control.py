@@ -314,9 +314,10 @@ class JobPaginationTests(unittest.TestCase):
         jobs = self.jobs()
         jobs[-1]["conclusion"] = "failure"
         gh = rc.GitHub(REPO)
+        data = run()
         with patch.object(rc.subprocess, "run", return_value=self.response(jobs)):
             with self.assertRaisesRegex(rc.ReleaseError, "successful, completed Release gate"):
-                rc.validate_run(gh, run(), {"default_branch": "main"}, SHA, 1, completed=True)
+                rc.validate_run(gh, data, {"default_branch": "main"}, SHA, 1, completed=True)
 
     def test_later_page_failure_discards_partial_jobs_before_retry(self):
         failed = http_response(502)
@@ -2218,12 +2219,13 @@ class ExecutingRunStatusTests(unittest.TestCase):
             [],
             [{**self.gh.jobs[0], "status": "queued", "conclusion": None}],
         ):
+            data = run()
             with (
                 self.subTest(snapshot=snapshot),
                 patch.object(self.gh, "pages", return_value=snapshot),
             ):
                 with self.assertRaises(rc.ReleaseError):
-                    rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
+                    rc.validate_run(self.gh, data, self.gh.info, SHA, 1, completed=True)
         self.sleep.assert_not_called()
 
     def test_duplicate_gate_on_later_page_is_not_a_propagation_delay(self):
