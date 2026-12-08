@@ -39,6 +39,9 @@ MAX_ROOTFS = 1024**3
 ENTRYPOINT = ["/sbin/tini", "--", "/usr/local/bin/inverter-gateway"]
 TARGET = "usr/local/bin/inverter-gateway"
 ANCESTORS = {"usr", "usr/local", "usr/local/bin"}
+PLATFORM = "linux/amd64"
+BLOB_PREFIX = "blobs/sha256/"
+INSPECT_FORMAT = "{{json .}}"
 
 
 def load_vendor():
@@ -58,7 +61,7 @@ def validated_archive(path, version, source):
         oci_validator.MAX_ROOTFS_BYTES = MAX_ROOTFS
         oci_validator.identity = bounded_oci_identity
         with ExitStack() as stack:
-            yield oci_validator.Archive(path, "linux/amd64", version, source, stack)
+            yield oci_validator.Archive(path, PLATFORM, version, source, stack)
     finally:
         (
             oci_validator.MAX_LAYER_BYTES,
@@ -219,67 +222,81 @@ def safe_member(entry):
     return name
 
 
+def layer_stream(archive, layer, stack):
+    """Open one layer stream with the required decompressor and its bound."""
+    stream = stack.enter_context(
+        archive.tar.extractfile(archive.blobs[BLOB_PREFIX + layer["digest"][7:]])
+    )
+    if layer["mediaType"].endswith("+gzip"):
+        return stack.enter_context(gzip.GzipFile(fileobj=stream))
+    if layer["mediaType"].endswith("+zstd"):
+        mod = load_vendor()
+        need(mod.zstd is not None, "zstd requires Python 3.14+")
+        return stack.enter_context(
+            mod.zstd.ZstdFile(
+                stream,
+                options={mod.zstd.DecompressionParameter.window_log_max: 27},
+            )
+        )
+    return stream
+
+
+def whiteout_target(leaf, parent):
+    """Resolve the path a whiteout entry removes without trusting its spelling."""
+    if leaf == ".wh..wh..opq":
+        return parent
+    return (parent + "/" if parent else "") + leaf[4:]
+
+
+def layer_state(tar, seen, total):
+    """Inspect one layer, returning its target replacement and whiteout state."""
+    replacement = None
+    removes_lower = False
+    for count, entry in enumerate(tar):
+        need(count < 100000, "Too many layer entries")
+        if entry.isdir() and entry.name in (".", "./"):
+            continue
+        name = safe_member(entry)
+        need(name not in seen, "Duplicate layer member")
+        seen.add(name)
+        total += max(entry.size, 0)
+        need(total <= MAX_ROOTFS, "Layer member bytes exceed bound")
+        parent, _, leaf = name.rpartition("/")
+        if leaf.startswith(".wh."):
+            need(entry.isreg() and entry.size == 0, "Invalid whiteout entry")
+            removed = whiteout_target(leaf, parent)
+            if removed == TARGET or removed in ANCESTORS or removed == "":
+                removes_lower = True
+            continue
+        if name in ANCESTORS and not entry.isdir():
+            raise ValueError("Target ancestor is not a real directory")
+        if name == TARGET:
+            need(
+                entry.isreg() and 64 <= entry.size <= MAX_NATIVE,
+                "Target binary must be bounded regular ELF",
+            )
+            data = tar.extractfile(entry).read(MAX_NATIVE + 1)
+            need(len(data) == entry.size, "Truncated target binary")
+            elf_header(data)
+            replacement = {"size": entry.size, "sha256": sha(data), "mode": entry.mode}
+    return replacement, removes_lower, total
+
+
 def final_binary(archive, image_manifest):
     """Inspect target only, without extracting. Reject target/ancestor aliases."""
     binary = None
     total = 0
     for layer in image_manifest["layers"]:
-        replacement = None
-        removes_lower = False
+        seen = set()
         with ExitStack() as stack:
-            stream = stack.enter_context(
-                archive.tar.extractfile(
-                    archive.blobs["blobs/sha256/" + layer["digest"][7:]]
-                )
-            )
-            if layer["mediaType"].endswith("+gzip"):
-                stream = stack.enter_context(gzip.GzipFile(fileobj=stream))
-            elif layer["mediaType"].endswith("+zstd"):
-                mod = load_vendor()
-                need(mod.zstd is not None, "zstd requires Python 3.14+")
-                stream = stack.enter_context(
-                    mod.zstd.ZstdFile(
-                        stream,
-                        options={mod.zstd.DecompressionParameter.window_log_max: 27},
-                    )
-                )
+            stream = layer_stream(archive, layer, stack)
             tar = stack.enter_context(tarfile.open(fileobj=stream, mode="r|"))
-            seen = set()
-            for count, e in enumerate(tar):
-                need(count < 100000, "Too many layer entries")
-                if e.isdir() and e.name in (".", "./"):
-                    continue
-                n = safe_member(e)
-                need(n not in seen, "Duplicate layer member")
-                seen.add(n)
-                total += max(e.size, 0)
-                need(total <= MAX_ROOTFS, "Layer member bytes exceed bound")
-                parent, _, leaf = n.rpartition("/")
-                if leaf.startswith(".wh."):
-                    need(e.isreg() and e.size == 0, "Invalid whiteout entry")
-                    removed = (parent + "/" if parent else "") + leaf[4:]
-                    if leaf == ".wh..wh..opq":
-                        removed = parent
-                    if removed == TARGET or removed in ANCESTORS or removed == "":
-                        removes_lower = True
-                    continue
-                if n in ANCESTORS and not e.isdir():
-                    raise ValueError("Target ancestor is not a real directory")
-                if n == TARGET:
-                    need(
-                        e.isreg() and 64 <= e.size <= MAX_NATIVE,
-                        "Target binary must be bounded regular ELF",
-                    )
-                    data = tar.extractfile(e).read(MAX_NATIVE + 1)
-                    need(len(data) == e.size, "Truncated target binary")
-                    elf_header(data)
-                    replacement = {"size": e.size, "sha256": sha(data), "mode": e.mode}
+            replacement, removes_lower, total = layer_state(tar, seen, total)
         # Whiteouts remove lower layers, independent of ordering within this layer.
-        binary = (
-            replacement
-            if replacement is not None
-            else (None if removes_lower else binary)
-        )
+        if replacement is not None:
+            binary = replacement
+        elif removes_lower:
+            binary = None
     need(
         binary is not None and binary["mode"] & 0o111,
         "Executable target missing after layer whiteouts",
@@ -294,8 +311,8 @@ def inspect_oci(path, version, source):
         need(archive.archive_identity == before, "OCI archive identity mismatch")
         image = archive.images[0]
         descriptor = image["descriptor"]
-        manifest = archive.read_json("blobs/sha256/" + descriptor["digest"][7:])
-        config = archive.read_json("blobs/sha256/" + image["config_sha256"])
+        manifest = archive.read_json(BLOB_PREFIX + descriptor["digest"][7:])
+        config = archive.read_json(BLOB_PREFIX + image["config_sha256"])
         runtime = config["config"]
         need(
             runtime.get("Entrypoint") == ENTRYPOINT
@@ -321,7 +338,7 @@ def inspect_oci(path, version, source):
             **before,
             "manifest_digest": descriptor["digest"],
             "config_digest": "sha256:" + image["config_sha256"],
-            "platform": "linux/amd64",
+            "platform": PLATFORM,
             "rootfs_diff_ids": config["rootfs"]["diff_ids"],
             "layers": manifest["layers"],
             "runtime_config": runtime,
@@ -467,7 +484,7 @@ def cleanup_container(cli, name, known_id, image_id, plan_hash):
             "unknown_create_outcome": known_id is None,
         }
     item = object_json(
-        bounded_command(cli + ["container", "inspect", name, "--format", "{{json .}}"])
+        bounded_command(cli + ["container", "inspect", name, "--format", INSPECT_FORMAT])
     )
     observed = container_identity(item, name, known_id, image_id, plan_hash)
     need(found == [observed], "Cleanup lookup/inspection ID mismatch")
@@ -496,7 +513,7 @@ def docker_archive(archive_path, destination, version, source, tag):
         )
         image = archive.images[0]
         manifest = archive.read_json(
-            "blobs/sha256/" + image["descriptor"]["digest"][7:]
+            BLOB_PREFIX + image["descriptor"]["digest"][7:]
         )
         config_name = image["config_sha256"] + ".json"
         layer_names = []
@@ -505,7 +522,7 @@ def docker_archive(archive_path, destination, version, source, tag):
             open(destination, "xb") as output,
             tarfile.open(fileobj=output, mode="w|") as tar,
         ):
-            config_member = archive.blobs["blobs/sha256/" + image["config_sha256"]]
+            config_member = archive.blobs[BLOB_PREFIX + image["config_sha256"]]
             with archive.tar.extractfile(config_member) as stream:
                 oci_validator.add_file(tar, config_name, config_member.size, stream)
             for index, layer in enumerate(manifest["layers"]):
@@ -514,7 +531,7 @@ def docker_archive(archive_path, destination, version, source, tag):
                 with ExitStack() as layer_stack:
                     stream = layer_stack.enter_context(
                         archive.tar.extractfile(
-                            archive.blobs["blobs/sha256/" + layer["digest"][7:]]
+                            archive.blobs[BLOB_PREFIX + layer["digest"][7:]]
                         )
                     )
                     if layer["mediaType"].endswith("+gzip"):
@@ -603,7 +620,7 @@ def cleanup_image(cli, tag, image_id, preexisting, imported):
         }
     need(found == {image_id}, "Temporary tag points to a different image")
     item = object_json(
-        bounded_command(cli + ["image", "inspect", tag, "--format", "{{json .}}"])
+        bounded_command(cli + ["image", "inspect", tag, "--format", INSPECT_FORMAT])
     )
     need(
         item.get("Id") == image_id and tag in item.get("RepoTags", []),
@@ -673,7 +690,7 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
                 )
         image = object_json(
             bounded_command(
-                cli + ["image", "inspect", image_id, "--format", "{{json .}}"]
+                cli + ["image", "inspect", image_id, "--format", INSPECT_FORMAT]
             )
         )
         validate_runtime_image(image, oci)
@@ -709,7 +726,7 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
         phase = "container-result"
         item = object_json(
             bounded_command(
-                cli + ["container", "inspect", container_id, "--format", "{{json .}}"]
+                cli + ["container", "inspect", container_id, "--format", INSPECT_FORMAT]
             )
         )
         checked_state = container_result(item, name, container_id, image_id, plan_hash)
@@ -721,7 +738,7 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
         validate_runtime_image(
             object_json(
                 bounded_command(
-                    cli + ["image", "inspect", image_id, "--format", "{{json .}}"]
+                    cli + ["image", "inspect", image_id, "--format", INSPECT_FORMAT]
                 )
             ),
             oci,
@@ -780,7 +797,7 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
         "tag": plan["tag"],
         "channel": plan["channel"],
         "plan_sha256": plan_hash,
-        "native_platform": "linux/amd64",
+        "native_platform": PLATFORM,
         "image_origin": "preexisting_exact_image"
         if preexisting
         else "imported_exact_archive",
@@ -830,7 +847,8 @@ def smoke(args):
         os.environ.get("GITHUB_RUN_ATTEMPT", ""),
     )
     need(
-        re.fullmatch(r"[1-9][0-9]*", run) and re.fullmatch(r"[1-9][0-9]*", attempt),
+        re.fullmatch(r"[1-9]\d*", run, re.ASCII)
+        and re.fullmatch(r"[1-9]\d*", attempt, re.ASCII),
         "Invalid run/attempt",
     )
     need(
