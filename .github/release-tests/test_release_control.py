@@ -313,9 +313,10 @@ class JobPaginationTests(unittest.TestCase):
     def test_failed_last_page_gate_still_blocks_publication(self):
         jobs = self.jobs()
         jobs[-1]["conclusion"] = "failure"
+        gh = rc.GitHub(REPO)
         with patch.object(rc.subprocess, "run", return_value=self.response(jobs)):
             with self.assertRaisesRegex(rc.ReleaseError, "successful, completed Release gate"):
-                rc.validate_run(rc.GitHub(REPO), run(), {"default_branch": "main"}, SHA, 1, completed=True)
+                rc.validate_run(gh, run(), {"default_branch": "main"}, SHA, 1, completed=True)
 
     def test_later_page_failure_discards_partial_jobs_before_retry(self):
         failed = http_response(502)
@@ -323,11 +324,12 @@ class JobPaginationTests(unittest.TestCase):
         for recover in (False, True):
             responses = [failed, self.response(self.jobs())] if recover else [failed] * 3
             with self.subTest(recover=recover), patch.object(rc.subprocess, "run", side_effect=responses) as command, patch.object(rc.time, "sleep"):
+                gh = rc.GitHub(REPO)
                 if recover:
-                    self.assertEqual(rc.GitHub(REPO).pages("actions/runs/17/attempts/1/jobs", "jobs"), self.jobs())
+                    self.assertEqual(gh.pages("actions/runs/17/attempts/1/jobs", "jobs"), self.jobs())
                 else:
                     with self.assertRaises(rc.GitHubError):
-                        rc.GitHub(REPO).pages("actions/runs/17/attempts/1/jobs", "jobs")
+                        gh.pages("actions/runs/17/attempts/1/jobs", "jobs")
                 self.assertEqual(command.call_count, len(responses))
                 self.assertTrue(all(call.args[0][-1].endswith("/jobs?per_page=20") for call in command.call_args_list))
 
@@ -1647,13 +1649,14 @@ class TransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
             asset = Path(temp) / "package.tar.gz"
             asset.write_bytes(b"package")
+            gh = rc.GitHub(REPO)
             for release_id in (0, -1, True, "01", "42/assets?other=1", None):
                 with (
                     self.subTest(release_id=release_id),
                     patch.object(rc.subprocess, "run") as command,
                 ):
                     with self.assertRaises(rc.ReleaseError):
-                        rc.GitHub(REPO).upload(RC_TAG, asset, release_id=release_id)
+                        gh.upload(RC_TAG, asset, release_id=release_id)
                     command.assert_not_called()
 
     def test_upload_timeout_is_not_retried_and_does_not_expose_output(self):
@@ -1663,9 +1666,10 @@ class TransportTests(unittest.TestCase):
             timeout = subprocess.TimeoutExpired(
                 ["private-path"], 900, output=b"private-body"
             )
+            gh = rc.GitHub(REPO)
             with patch.object(rc.subprocess, "run", side_effect=timeout) as command:
                 with self.assertRaises(rc.GitHubError) as caught:
-                    rc.GitHub(REPO).upload(RC_TAG, asset, release_id=42)
+                    gh.upload(RC_TAG, asset, release_id=42)
                 command.assert_called_once()
             self.assertNotIn("private", str(caught.exception))
             self.assertNotIn(temp, str(caught.exception))
@@ -1692,6 +1696,7 @@ class TransportTests(unittest.TestCase):
                     + json.dumps(body).encode(),
                     b"",
                 )
+                gh = rc.GitHub(REPO)
                 with (
                     self.subTest(status=status, body=body),
                     patch.object(
@@ -1699,7 +1704,7 @@ class TransportTests(unittest.TestCase):
                     ) as command,
                 ):
                     with self.assertRaises(rc.ReleaseError):
-                        rc.GitHub(REPO).upload(RC_TAG, asset, release_id=42)
+                        gh.upload(RC_TAG, asset, release_id=42)
                     command.assert_called_once()
 
     def test_upload_parse_failure_keeps_draft_and_reports_safe_asset_context(self):
@@ -1757,6 +1762,7 @@ class TransportTests(unittest.TestCase):
             asset.write_bytes(b"package")
             for stdout in (None, b"private response body", b"HTTP/2.0 201 Created\r\n"):
                 response = subprocess.CompletedProcess([], 0, stdout, b"")
+                gh = rc.GitHub(REPO)
                 with (
                     self.subTest(stdout=stdout),
                     patch.object(
@@ -1764,7 +1770,7 @@ class TransportTests(unittest.TestCase):
                     ) as command,
                 ):
                     with self.assertRaises(rc.GitHubError) as error:
-                        rc.GitHub(REPO).upload(RC_TAG, asset, release_id=42)
+                        gh.upload(RC_TAG, asset, release_id=42)
                     command.assert_called_once()
                     self.assertIn(f"upload {RC_TAG} {asset.name}", str(error.exception))
                     self.assertNotIn("private response body", str(error.exception))
@@ -2215,9 +2221,9 @@ class ExecutingRunStatusTests(unittest.TestCase):
             with (
                 self.subTest(snapshot=snapshot),
                 patch.object(self.gh, "pages", return_value=snapshot),
-                self.assertRaises(rc.ReleaseError),
             ):
-                rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
+                with self.assertRaises(rc.ReleaseError):
+                    rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
         self.sleep.assert_not_called()
 
     def test_duplicate_gate_on_later_page_is_not_a_propagation_delay(self):

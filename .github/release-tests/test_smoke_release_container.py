@@ -231,12 +231,12 @@ class SmokeTests(unittest.TestCase):
                     "inverter-gateway-release-smoke:" + "b" * 32,
                 )
             self.assertEqual(
+                old,
                 (
                     g.oci_validator.MAX_LAYER_BYTES,
                     g.oci_validator.MAX_ROOTFS_BYTES,
                     g.oci_validator.identity,
                 ),
-                old,
             )
         self.assertFalse((self.root / "second.tar").exists())
 
@@ -309,7 +309,7 @@ class SmokeTests(unittest.TestCase):
                 intent = g.read_json(self.diagnostics / "intent.json")
                 name = c[c.index("--name") + 1]
                 self.assertEqual(name, intent["name"])
-                self.assertTrue("--entrypoint" not in c)
+                self.assertNotIn("--entrypoint", c)
                 self.assertEqual(c[-2:], [self.report["config_digest"], "--version"])
                 for required in [
                     "--network=none",

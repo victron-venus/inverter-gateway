@@ -32,6 +32,7 @@ REPORT = "fuzz-report.json"
 RUN_LOG = "run.log"
 SHA_PATTERN = r"[a-f0-9]{40}"
 SHA = re.compile(SHA_PATTERN)
+ARGUMENT = re.compile(r"[A-Za-z0-9_./:=+@%^,-]+")
 CORPUS_FILES = 10000
 CORPUS_BYTES = 64 * 1024 * 1024
 
@@ -323,8 +324,20 @@ def split_receipts(receipts: list[dict]) -> tuple[list[dict], list[dict]]:
     return [r for r in receipts if r not in validation], validation
 
 
+def reviewed_argv(command: list[str]) -> list[str]:
+    """Rebuild the reviewed literal argv, refusing anything a shell would split."""
+    reviewed = []
+    for argument in command:
+        match = ARGUMENT.fullmatch(argument)
+        if match is None:
+            raise ValueError(f"Fuzz argv is not a reviewed literal: {argument!r}")
+        reviewed.append(match[0])
+    return reviewed
+
+
 def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated: bool) -> tuple[int, float]:
     # Build commands are reviewed source; do not interpolate them into a shell.
+    command = reviewed_argv(command)
     if isolated:
         # Preserve the venv entry point: resolving its symlink selects the base
         # interpreter and silently discards pyvenv.cfg and installed packages.
