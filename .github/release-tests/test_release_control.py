@@ -14,12 +14,16 @@ import importlib.util
 import io
 import json
 import os
-import subprocess
+
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
 import tempfile
 import unittest
 import zipfile
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -28,10 +32,359 @@ SPEC = importlib.util.spec_from_file_location(
 )
 rc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rc)
+# These fixtures model the original unsigned publication contract. Consumers may
+# opt into signatures; that boundary is exercised with enforcement enabled in
+# test_release_signing.py, rather than requiring Cosign/network access here.
+rc.RELEASE_SIGNATURES_REQUIRED = False
 
 REPO = "example/project"
 SHA = "a" * 40
 RC_TAG = "v1.2.3-rc.2"
+
+
+def http_response(status=0, stdout=b"{}", error_format="gh: API failed (HTTP {status})"):
+    """Return a complete gh --include fixture independent of retry support."""
+    return subprocess.CompletedProcess(
+        [], bool(status), f"HTTP/2.0 {status or 200} Test\nContent-Type: application/json\r\n\r\n".encode() + stdout,
+        error_format.format(status=status).encode() if status else b"",
+    )
+
+
+class MetadataReadRetryTests(unittest.TestCase):
+    """Transient metadata failures cannot replay publication or change policy."""
+
+    ERROR_FORMATS = (
+        "gh: Server Error (HTTP {status})",
+        "gh: Server Error (HTTP {status}) (HTTP {status})",
+        "gh: HTTP {status}",
+        "gh: HTTP {status}\n",
+        "gh: HTTP {status}: Gateway response",
+        "gh: HTTP {status} \t\r\n",
+        "gh: HTTP {status}: Gateway response\r\n",
+    )
+
+    response = staticmethod(http_response)
+
+    def failed_request(self, message, method="GET", path="git/ref/tags/v1.2.3", status=403):
+        """A lookup or write failure must come from the expected API request."""
+        def run(command, **_kwargs):
+            self.assertEqual(command[:2], ["gh", "api"])
+            self.assertEqual(command[command.index("--method") + 1], method)
+            self.assertEqual(command[-2:], ["--", f"repos/{REPO}/{path}"])
+            return subprocess.CompletedProcess(command, 1, self.response(status).stdout, message)
+        return run
+
+    def test_transient_read_retries_and_discards_partial_pages(self):
+        for status, error_format in product((500, 502, 503, 504), self.ERROR_FORMATS):
+            partial = self.response(stdout=b'[{"partial": true}]').stdout
+            failed = self.response(status, b'{"errors":"HTTP 404"}', error_format)
+            failed.stdout = partial + b"\n" + failed.stdout
+            with (
+                self.subTest(status=status, error_format=error_format),
+                patch.object(rc.subprocess, "run", side_effect=[
+                    failed,
+                    self.response(stdout=b'[{"id": 42}]'),
+                ]) as run,
+                patch.object(rc.time, "sleep") as sleep,
+                patch.object(rc.random, "uniform", return_value=1.5),
+            ):
+                self.assertEqual(rc.GitHub(REPO).pages("releases"), [{"id": 42}])
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+                self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                sleep.assert_called_once_with(1.5)
+
+    def test_exhausted_reads_fail_without_becoming_missing(self):
+        gh = rc.GitHub(REPO)
+        with (
+            patch.object(rc.subprocess, "run", return_value=self.response(502)) as run,
+            patch.object(rc.time, "sleep") as sleep,
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            gh.optional("actions/runs/42")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertFalse(error.exception.not_found)
+        self.assertIn("HTTP 502", str(error.exception))
+
+    def test_only_exact_missing_status_allows_an_optional_resource(self):
+        gh = rc.GitHub(REPO)
+        for error_format in self.ERROR_FORMATS:
+            with (
+                self.subTest(error_format=error_format),
+                patch.object(rc.subprocess, "run", side_effect=self.failed_request(
+                    self.response(404, error_format=error_format).stderr, status=404,
+                )) as run,
+                patch.object(rc.time, "sleep") as sleep,
+            ):
+                self.assertIsNone(gh.optional("git/ref/tags/v1.2.3"))
+            run.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_embedded_missing_status_cannot_authorize_an_absent_release(self):
+        gh = rc.GitHub(REPO)
+        cases = (
+            (b"gh: Request failed: HTTP 404 from upstream (HTTP 403)", 1),
+            (b"gh: HTTP 4040: invalid status", 1),
+            (b"gh: HTTP 404suffix", 1),
+            (b"other tool: HTTP 404", 1),
+            (b"gh: HTTP 404: Gateway reported (HTTP 502)", 1),
+            (b"gh: HTTP 502: Gateway reported (HTTP 404)", 1),
+            (b"gh: Forbidden (HTTP 403) (HTTP 404)", 1),
+            (b"gh: Not Found (HTTP 404) (HTTP 403)", 1),
+            (b"gh: Untrusted message (HTTP 404) with more text", 1),
+            (b"other tool: Not Found (HTTP 404)", 1),
+            (b"gh: HTTP 404\ngh: HTTP 403", 1),
+            (b"gh: HTTP 502: upstream returned HTTP 404", 3),
+        )
+        for message, attempts in cases:
+            with (
+                self.subTest(message=message),
+                patch.object(rc.subprocess, "run", side_effect=self.failed_request(
+                    message, status=502 if attempts == 3 else 403,
+                )) as run,
+                patch.object(rc.time, "sleep"),
+                self.assertRaises(rc.GitHubError) as error,
+            ):
+                rc.ensure_absent(gh, "v1.2.3")
+            self.assertFalse(error.exception.not_found)
+            self.assertEqual(run.call_count, attempts)
+
+    def test_failed_write_uses_the_same_exact_missing_status(self):
+        gh = rc.GitHub(REPO)
+        with (
+            patch.object(rc.subprocess, "run", side_effect=self.failed_request(
+                b"gh: Authorization error mentions HTTP 404 (HTTP 403)",
+                method="POST", path="releases",
+            )) as run,
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            gh.api("releases", "POST", {"tag_name": RC_TAG})
+        self.assertFalse(error.exception.not_found)
+        run.assert_called_once()
+
+    def test_multiline_diagnostics_cannot_override_forbidden_http_status(self):
+        gh = rc.GitHub(REPO)
+        for message in (
+            b"gh: HTTP 404: upstream\nfailure (HTTP 502)\n",
+            b"gh: HTTP 404: upstream\r\nfailure (HTTP 403)\r\n",
+            b"gh: HTTP 404: upstream\rfailure (HTTP 502)\r",
+            b"gh: HTTP 502: upstream\nfailure (HTTP 403)\n",
+            b"gh: HTTP 404\ngh: HTTP 404\n",
+            b"gh: HTTP 404\n\n",
+            b"\ngh: HTTP 404\n",
+            b"gh: HTTP 502\nadditional diagnostic\n",
+            b"gh: Not Found\nadditional detail (HTTP 404)\n",
+        ):
+            for operation in (
+                lambda: gh.optional("git/ref/tags/v1.2.3"),
+                lambda: rc.ensure_absent(gh, "v1.2.3"),
+            ):
+                with self.subTest(message=message, operation=operation):
+                    with (
+                        patch.object(rc.subprocess, "run", side_effect=self.failed_request(message)) as run,
+                        patch.object(rc.time, "sleep") as sleep,
+                        self.assertRaises(rc.GitHubError) as error,
+                    ):
+                        operation()
+                    self.assertFalse(error.exception.not_found)
+                    run.assert_called_once()
+                    sleep.assert_not_called()
+
+    def test_timeouts_are_bounded_and_do_not_expose_partial_output(self):
+        gh = rc.GitHub(REPO)
+        with (
+            patch.object(rc.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                ["gh"], 30, output=b"private payload", stderr=b"private diagnostics"
+            )) as run,
+            patch.object(rc.time, "sleep") as sleep,
+            patch.object(rc.random, "uniform", side_effect=lambda low, high: high),
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            gh.api("actions/runs/42")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sum(call.args[0] for call in sleep.call_args_list), 6)
+        self.assertNotIn("private", str(error.exception))
+        self.assertIn("timed out after 3 attempts", str(error.exception))
+
+    def test_policy_and_rate_limit_errors_are_not_retried(self):
+        gh = rc.GitHub(REPO)
+        for status, error_format in product(
+            (400, 401, 403, 404, 409, 422, 429, 501), self.ERROR_FORMATS
+        ):
+            with (
+                self.subTest(status=status, error_format=error_format),
+                patch.object(rc.subprocess, "run", return_value=self.response(
+                    status, error_format=error_format
+                )) as run,
+                patch.object(rc.time, "sleep") as sleep,
+                self.assertRaises(rc.GitHubError),
+            ):
+                gh.api("actions/runs/42")
+            run.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_unrelated_details_and_longer_status_numbers_do_not_trigger_retry(self):
+        gh = rc.GitHub(REPO)
+        for message in (
+            b"gh: HTTP 403: Gateway reported (HTTP 502)",
+            b"gh: HTTP 502: Gateway reported (HTTP 403)",
+            b"gh: HTTP 502: Gateway reported (HTTP 503)",
+            b"gh: Forbidden (HTTP 403) (HTTP 502)",
+            b"gh: Bad Gateway (HTTP 502) (HTTP 403)",
+            b"gh: Untrusted message (HTTP 502) with more text",
+            b"gh: HTTP 502-not-status",
+            b"gh: HTTP 502.5",
+            b"gh: HTTP 5020: invalid status",
+            b"gh: HTTP 502suffix",
+            b"other tool: HTTP 502",
+        ):
+            with (
+                self.subTest(message=message),
+                patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, self.response(403).stdout, message,
+                )) as run,
+                patch.object(rc.time, "sleep") as sleep,
+                self.assertRaises(rc.GitHubError),
+            ):
+                gh.api("actions/runs/42")
+            run.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_writes_are_not_replayed(self):
+        gh = rc.GitHub(REPO)
+        cases = [
+            ("releases", "POST", {"tag_name": RC_TAG}, "json"),
+            ("releases/42", "PATCH", {"draft": False}, "json"),
+            ("contents/release-version-state.json", "PUT", {"branch": "release-version-state"}, "json"),
+        ]
+        for (path, method, body, mode), error_format in product(cases, self.ERROR_FORMATS):
+            with (
+                self.subTest(method=method, path=path, error_format=error_format),
+                patch.object(rc.subprocess, "run", return_value=self.response(
+                    502, error_format=error_format
+                )) as run,
+                patch.object(rc.time, "sleep") as sleep,
+                self.assertRaises(rc.GitHubError),
+            ):
+                gh.request(path, method, body, mode)
+            run.assert_called_once()
+            sleep.assert_not_called()
+            self.assertNotIn("timeout", run.call_args.kwargs)
+
+
+
+class JobPaginationTests(unittest.TestCase):
+    """Small job pages retain complete, fail-closed release evidence."""
+
+    @staticmethod
+    def jobs():
+        jobs = [
+            {"id": index, "name": f"check-{index}", "head_sha": SHA,
+             "status": "completed", "conclusion": "success"}
+            for index in range(1, 95)
+        ]
+        jobs[-1]["name"] = "Release gate"
+        return jobs
+
+    @staticmethod
+    def response(jobs):
+        pages = [
+            http_response(stdout=json.dumps({"total_count": len(jobs), "jobs": jobs[start:start + 20]}).encode()).stdout
+            for start in range(0, len(jobs), 20)
+        ]
+        return subprocess.CompletedProcess([], 0, b"\n".join(pages), b"")
+
+    def test_small_pages_keep_all_jobs_and_the_last_page_gate(self):
+        jobs = self.jobs()
+        gh = rc.GitHub(REPO)
+
+        def service(command, **_kwargs):
+            if command[-1].endswith("per_page=100"):
+                return http_response(502)
+            self.assertEqual(command[-1], f"repos/{REPO}/actions/runs/17/attempts/1/jobs?per_page=20")
+            self.assertIn("--paginate", command)
+            return self.response(jobs)
+
+        with patch.object(rc.subprocess, "run", side_effect=service), patch.object(rc.time, "sleep"):
+            self.assertEqual(gh.pages("actions/runs/17/attempts/1/jobs", "jobs"), jobs)
+            rc.validate_run(gh, run(), {"default_branch": "main"}, SHA, 1, completed=True)
+
+    def test_failed_last_page_gate_still_blocks_publication(self):
+        jobs = self.jobs()
+        jobs[-1]["conclusion"] = "failure"
+        gh = rc.GitHub(REPO)
+        data = run()
+        with patch.object(rc.subprocess, "run", return_value=self.response(jobs)):
+            with self.assertRaisesRegex(rc.ReleaseError, "successful, completed Release gate"):
+                rc.validate_run(gh, data, {"default_branch": "main"}, SHA, 1, completed=True)
+
+    def test_later_page_failure_discards_partial_jobs_before_retry(self):
+        failed = http_response(502)
+        failed.stdout = http_response(stdout=b'{"total_count":94,"jobs":[{"id":999}]}').stdout + b"\n" + failed.stdout
+        for recover in (False, True):
+            responses = [failed, self.response(self.jobs())] if recover else [failed] * 3
+            with self.subTest(recover=recover), patch.object(rc.subprocess, "run", side_effect=responses) as command, patch.object(rc.time, "sleep"):
+                gh = rc.GitHub(REPO)
+                if recover:
+                    self.assertEqual(gh.pages("actions/runs/17/attempts/1/jobs", "jobs"), self.jobs())
+                else:
+                    with self.assertRaises(rc.GitHubError):
+                        gh.pages("actions/runs/17/attempts/1/jobs", "jobs")
+                self.assertEqual(command.call_count, len(responses))
+                self.assertTrue(all(call.args[0][-1].endswith("/jobs?per_page=20") for call in command.call_args_list))
+
+    def test_other_paginated_metadata_keeps_its_page_size(self):
+        with patch.object(rc.subprocess, "run", return_value=http_response(stdout=b"[]")) as command:
+            self.assertEqual(rc.GitHub(REPO).pages("releases"), [])
+        self.assertEqual(command.call_args.args[0][-1], f"repos/{REPO}/releases?per_page=100")
+
+
+class AutomaticBetaPreparationTests(unittest.TestCase):
+    """An occupied base skips only automatic builds, never explicit requests."""
+
+    def test_existing_stable_tag_closes_only_push_cycle(self):
+        gh = Mock()
+        gh.api.return_value = {
+            "ref": "refs/tags/v1.2.3",
+            "object": {"type": "commit", "sha": SHA},
+        }
+        result = rc.closed_push_cycle(gh, "1.2.3", "push")
+        self.assertEqual(result["status"], "version-required")
+        self.assertEqual(result["build"], "false")
+        self.assertEqual(result["version"], "1.2.3")
+        gh.api.assert_called_once_with("git/ref/tags/v1.2.3")
+        for kind in ("workflow_dispatch", "schedule"):
+            gh.reset_mock()
+            self.assertIsNone(rc.closed_push_cycle(gh, "1.2.3", kind))
+            gh.api.assert_not_called()
+
+    def test_missing_tag_continues_but_api_errors_cannot_authorize_skip(self):
+        gh = rc.GitHub(REPO)
+        with patch.object(gh, "api", side_effect=rc.GitHubError("HTTP 404", True)):
+            self.assertIsNone(rc.closed_push_cycle(gh, "1.2.3", "push"))
+        for message in ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 500"):
+            with (
+                self.subTest(message=message),
+                patch.object(gh, "api", side_effect=rc.GitHubError(message)),
+                self.assertRaisesRegex(rc.GitHubError, message),
+            ):
+                rc.closed_push_cycle(gh, "1.2.3", "push")
+
+    def test_malformed_or_wrong_tag_response_fails_closed(self):
+        gh = Mock()
+        for ref in (
+            None,
+            {},
+            [],
+            {"ref": "refs/tags/v1.2.4", "object": {"type": "commit", "sha": SHA}},
+        ):
+            gh.api.return_value = ref
+            with (
+                self.subTest(ref=ref),
+                self.assertRaisesRegex(rc.ReleaseError, "Invalid stable tag"),
+            ):
+                rc.closed_push_cycle(gh, "1.2.3", "push")
 
 
 def policy():
@@ -98,6 +451,7 @@ def run(run_id=17, completed=True):
     """Return a trusted default-branch Actions run with configurable completion."""
     return {
         "id": run_id,
+        "run_number": run_id,
         "repository": {"full_name": REPO},
         "head_repository": {"full_name": REPO},
         "head_sha": SHA,
@@ -120,6 +474,19 @@ class FakeGitHub:
     def __init__(self):
         self.info = {"full_name": REPO, "default_branch": "main"}
         self.runs = {17: run(), 99: run(99, False)}
+        self.default_head = SHA
+        self.github_directories = {
+            sha: [
+                {
+                    "name": "workflows",
+                    "path": ".github/workflows",
+                    "type": "dir",
+                    "sha": "c" * 40,
+                }
+            ]
+            for sha in (SHA, "b" * 40)
+        }
+        self.successors = []
         self.source_policies = {SHA: policy()}
         self.policy_reads = []
         self.jobs = [
@@ -199,6 +566,21 @@ class FakeGitHub:
             self.writes.append((path, method, deepcopy(body)))
         if path == "":
             return deepcopy(self.info)
+        if path == "git/ref/heads/main":
+            return {
+                "ref": "refs/heads/main",
+                "object": {"type": "commit", "sha": self.default_head},
+            }
+        if path.startswith("actions/workflows/release-pipeline.yml/runs?"):
+            return {
+                "total_count": len(self.successors),
+                "workflow_runs": deepcopy(self.successors),
+            }
+        if path.startswith("contents/.github?ref="):
+            sha = path.split("?ref=", 1)[1]
+            if sha not in self.github_directories:
+                raise rc.GitHubError("HTTP 404", True)
+            return deepcopy(self.github_directories[sha])
         if path.startswith(f"contents/{rc.POLICY}?ref="):
             sha = path.split("?ref=", 1)[1]
             self.policy_reads.append(sha)
@@ -210,7 +592,10 @@ class FakeGitHub:
         if path == "environments/release":
             return deepcopy(self.environment)
         if path.startswith("compare/"):
-            return {"status": "identical", "merge_base_commit": {"sha": SHA}}
+            return {
+                "status": "identical" if self.default_head == SHA else "ahead",
+                "merge_base_commit": {"sha": SHA},
+            }
         if path.startswith("git/ref/tags/"):
             tag = path.removeprefix("git/ref/tags/")
             if tag not in self.refs:
@@ -278,12 +663,14 @@ class FakeGitHub:
             return self.archive
         raise AssertionError(f"Unexpected download {path}")
 
-    def upload(self, tag, path):
+    def download_asset(self, path, output):
+        """Write the stored bytes through the release client's streaming contract."""
+        output.write(self.binary(path))
+
+    def upload(self, tag, path, *, release_id):
         """Model asset upload and optionally corrupt its server-side bytes."""
         self.writes.append(("upload", tag, path.name))
-        release_id = next(
-            key for key, value in self.releases.items() if value["tag_name"] == tag
-        )
+        assert self.releases[release_id]["tag_name"] == tag
         asset_id = max(self.files) + 1
         data = path.read_bytes()
         self.files[asset_id] = b"x" * len(data) if self.corrupt_upload else data
@@ -352,6 +739,86 @@ class ReleaseControlTests(unittest.TestCase):
             ("git/refs", "POST", {"ref": "refs/tags/v1.2.3", "sha": SHA}),
         )
         self.assertEqual(self.gh.writes[-1][1], "PATCH")
+
+    def test_workflow_drift_rejects_promotion_without_stranding_stable_tag(self):
+        """Known historical-workflow denial must not consume the stable identity."""
+        self.gh.default_head = "b" * 40
+        self.gh.github_directories[self.gh.default_head][0]["sha"] = "d" * 40
+        with patch.object(
+            self.gh, "download_asset", wraps=self.gh.download_asset
+        ) as download:
+            self.reject_promotion()
+        download.assert_not_called()
+        self.assertNotIn("v1.2.3", self.gh.refs)
+
+    def test_older_rc_with_identical_workflows_keeps_exact_candidate_bytes(self):
+        """Unrelated source changes do not prevent promotion of an accepted RC."""
+        self.gh.default_head = "b" * 40
+        self.test_promote_copies_exact_candidate_bytes_then_publishes_latest()
+
+    def test_promotion_waits_for_fresh_active_run_and_keeps_rc_bytes(self):
+        """A stale post-approval status delays, rather than bypasses, promotion."""
+        original_api = self.gh.api
+        statuses = iter(("waiting", "queued", "in_progress"))
+
+        def delayed(path, method="GET", body=None):
+            value = original_api(path, method, body)
+            if path == "actions/runs/99":
+                value["status"] = next(statuses)
+            return value
+
+        with (
+            patch.object(self.gh, "api", side_effect=delayed),
+            patch.object(rc.time, "sleep") as sleep,
+            patch.object(rc.time, "monotonic", return_value=0),
+        ):
+            result = rc.promote(self.args)
+        self.assertEqual(sleep.call_count, 2)
+        stable = next(
+            item
+            for item in self.gh.releases.values()
+            if item["tag_name"] == result["tag"]
+        )
+        expected = {a["name"]: self.gh.files[a["id"]] for a in self.gh.assets[10]}
+        actual = {
+            a["name"]: self.gh.files[a["id"]] for a in self.gh.assets[stable["id"]]
+        }
+        self.assertEqual(actual, expected)
+
+    def test_candidate_waits_for_fresh_active_run_before_gate(self):
+        """The unversioned publisher uses the same bounded execution check."""
+        self.event.write_text(json.dumps({"inputs": {"channel": "rc"}}))
+        assets = self.directory / "candidate"
+        assets.mkdir()
+        (assets / "candidate.zip").write_bytes(b"candidate-build")
+        args = argparse.Namespace(
+            repo=REPO,
+            channel="rc",
+            version="2.0.0",
+            sha=SHA,
+            run_id="99",
+            run_attempt="1",
+            sequence=None,
+            assets=str(assets),
+        )
+        original_api = self.gh.api
+        statuses = iter(("requested", "in_progress"))
+
+        def delayed(path, method="GET", body=None):
+            value = original_api(path, method, body)
+            if path == "actions/runs/99":
+                value["status"] = next(statuses)
+            return value
+
+        with (
+            patch.object(self.gh, "api", side_effect=delayed),
+            patch.object(rc.time, "sleep") as sleep,
+            patch.object(rc.time, "monotonic", return_value=0),
+            patch.object(rc, "EVIDENCE", self.directory / "evidence" / rc.MANIFEST),
+        ):
+            result = rc.candidate(args)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertTrue(result["tag"].startswith("v2.0.0-rc."))
 
     def test_untrusted_source_runs_never_write(self):
         """Untrusted source runs never write."""
@@ -514,6 +981,7 @@ class ReleaseControlTests(unittest.TestCase):
                     rc, "EVIDENCE", self.directory / "evidence" / rc.MANIFEST
                 ):
                     result = rc.candidate(args)
+                self.assertEqual(result["status"], "published")
                 released = next(
                     value
                     for value in self.gh.releases.values()
@@ -523,6 +991,85 @@ class ReleaseControlTests(unittest.TestCase):
                 self.assertFalse(released["draft"])
                 self.assertEqual(released["make_latest"], "false")
                 self.assertTrue(result["tag"].startswith(f"v2.0.0-{channel}."))
+
+    def test_invalid_candidate_notes_preserve_existing_evidence(self):
+        """Notes are a precondition for persistent evidence as well as GitHub writes."""
+        self.gh.runs[99]["status"] = "in_progress"
+        self.event.write_text(json.dumps({"inputs": {"channel": "beta"}}))
+        assets = self.directory / "notes-assets"
+        assets.mkdir()
+        (assets / "candidate.zip").write_bytes(b"candidate-build")
+        evidence = self.directory / "existing-evidence"
+        evidence.write_bytes(b"previous successful release")
+        args = argparse.Namespace(
+            repo=REPO,
+            channel="beta",
+            version="2.0.0",
+            sha=SHA,
+            run_id="99",
+            run_attempt="1",
+            sequence=None,
+            assets=str(assets),
+        )
+        with (
+            patch.object(rc, "EVIDENCE", evidence),
+            patch.object(
+                rc, "release_notes", side_effect=rc.ReleaseError("missing notes")
+            ),
+            self.assertRaisesRegex(rc.ReleaseError, "missing notes"),
+        ):
+            rc.candidate(args)
+        self.assertEqual(evidence.read_bytes(), b"previous successful release")
+        self.assertEqual(self.gh.writes, [])
+
+    def test_legacy_automatic_candidate_never_writes_evidence_when_superseded(self):
+        """Both publication entry points apply the same early and final guard."""
+        assets = self.directory / "automatic"
+        assets.mkdir()
+        (assets / "candidate.zip").write_bytes(b"candidate-build")
+        evidence = self.directory / "evidence" / rc.MANIFEST
+        args = argparse.Namespace(
+            repo=REPO,
+            channel="beta",
+            version="2.0.0",
+            sha=SHA,
+            run_id="99",
+            run_attempt="1",
+            sequence=None,
+            assets=str(assets),
+        )
+        self.gh.runs[99]["event"] = "push"
+        os.environ["GITHUB_EVENT_NAME"] = "push"
+        original = rc.stage_assets
+
+        def advance():
+            self.gh.default_head = "b" * 40
+            self.gh.successors = [
+                {
+                    **run(100, False),
+                    "head_sha": "b" * 40,
+                    "event": "push",
+                }
+            ]
+
+        for late in (True, False):
+            self.gh.default_head = SHA
+
+            def staged(*values):
+                result = original(*values)
+                advance()
+                return result
+
+            if not late:
+                advance()
+            with (
+                patch.object(rc, "stage_assets", side_effect=staged),
+                patch.object(rc, "EVIDENCE", evidence),
+            ):
+                result = rc.candidate(args)
+            self.assertEqual(result["status"], "superseded")
+            self.assertEqual(self.gh.writes, [])
+            self.assertFalse(evidence.exists())
 
     def test_candidate_base_cannot_already_be_stable(self):
         """Candidate base cannot already be stable."""
@@ -650,6 +1197,254 @@ class ReleaseControlTests(unittest.TestCase):
         self.reject_promotion()
 
 
+class PublicationPermissionTests(unittest.TestCase):
+    """Publication credentials fail closed before any ledger or release mutation."""
+
+    @staticmethod
+    def probe(scopes="repo, workflow", **repository):
+        """Return captured permission headers, never a real credential."""
+        body = {"full_name": REPO, "private": False, "permissions": {"push": True}}
+        body.update(repository)
+        header = "HTTP/2.0 200 OK\r\nX-OAuth-Scopes: " + scopes + "\r\n\r\n"
+        return subprocess.CompletedProcess([], 0, header.encode() + rc.json_bytes(body))
+
+    def test_default_token_does_not_change_or_probe(self):
+        """Consumers that did not opt in preserve their GITHUB_TOKEN behavior."""
+        with (
+            patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": ""}),
+            patch.object(rc.subprocess, "run") as command,
+        ):
+            gh = rc.GitHub(REPO)
+        self.assertFalse(gh.workflow_scope_verified)
+        command.assert_not_called()
+
+    def test_scoped_classic_token_probe_is_read_only_and_secret_safe(self):
+        """Both public-only and repo scopes work without credentials in arguments."""
+        for scopes in ("repo, workflow", "public_repo, workflow"):
+            with (
+                self.subTest(scopes=scopes),
+                patch.dict(
+                    os.environ,
+                    {
+                        # Deliberate test credential, never used for authentication.
+                        "GH_TOKEN": "test-secret",  # nosec B105
+                        "RELEASE_REQUIRE_WORKFLOW_SCOPE": "true",
+                    },
+                ),
+                patch.object(
+                    rc.subprocess, "run", return_value=self.probe(scopes)
+                ) as command,
+            ):
+                gh = rc.GitHub(REPO)
+                self.assertTrue(gh.workflow_scope_verified)
+                rc.check_workflow_publication(gh, SHA)
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(
+                command.call_args.args[0],
+                [
+                    "gh",
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "--method",
+                    "GET",
+                    "--include",
+                    "--",
+                    "repos/" + REPO,
+                ],
+            )
+            self.assertNotIn("test-secret", str(command.call_args))
+
+    def test_scope_or_repository_mismatch_rejects_before_write(self):
+        """Missing scopes, fine-grained tokens and read-only access cannot publish."""
+        cases = [
+            self.probe("repo"),
+            self.probe("workflow"),
+            self.probe(""),
+            self.probe("public_repo, workflow", private=True),
+            self.probe(full_name="other/project"),
+            self.probe(permissions={"push": False}),
+        ]
+        for response in cases:
+            with (
+                self.subTest(response=response.stdout),
+                patch.dict(
+                    os.environ,
+                    {
+                        # Deliberate test credential, never used for authentication.
+                        "GH_TOKEN": "test-secret",  # nosec B105
+                        "RELEASE_REQUIRE_WORKFLOW_SCOPE": "true",
+                    },
+                ),
+                patch.object(rc.subprocess, "run", return_value=response) as command,
+                self.assertRaises(rc.ReleaseError),
+            ):
+                rc.GitHub(REPO)
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(command.call_args.args[0][5], "GET")
+
+    def test_missing_secret_never_uses_a_fallback_identity(self):
+        """An empty selected Actions secret must fail before gh can fall back."""
+        with (
+            patch.dict(
+                # Deliberate test credential, never used for authentication.
+                os.environ,
+                {"GH_TOKEN": "", "RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"},  # nosec B105
+            ),
+            patch.object(rc.subprocess, "run") as command,
+            self.assertRaises(rc.ReleaseError),
+        ):
+            rc.GitHub(REPO)
+        command.assert_not_called()
+
+    def test_failed_reprobe_clears_previous_workflow_authorization(self):
+        """A previously scoped client cannot retain authorization after a failed probe."""
+        with (
+            patch.dict(
+                os.environ,
+                # Deliberate test credential, never used for authentication.
+                {"GH_TOKEN": "test-secret", "RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"},  # nosec B105
+            ),
+            patch.object(rc.subprocess, "run", return_value=self.probe()) as command,
+        ):
+            gh = rc.GitHub(REPO)
+            command.return_value = self.probe("repo")
+            with self.assertRaises(rc.ReleaseError):
+                gh.verify_publication_permissions()
+            self.assertFalse(gh.workflow_scope_verified)
+
+    def test_probe_failure_does_not_print_payload_or_auth_diagnostics(self):
+        """The permission probe never returns raw potentially sensitive diagnostics."""
+        response = subprocess.CompletedProcess(
+            [], 1, b"private response", b"test-secret"
+        )
+        with (
+            patch.dict(
+                os.environ,
+                # Deliberate test credential, never used for authentication.
+                {"GH_TOKEN": "test-secret", "RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"},  # nosec B105
+            ),
+            patch.object(rc.subprocess, "run", return_value=response),
+            self.assertRaises(rc.ReleaseError) as error,
+        ):
+            rc.GitHub(REPO)
+        self.assertEqual(
+            str(error.exception), "Publication token permission probe failed"
+        )
+
+    def test_api_error_identifies_method_and_route_without_body(self):
+        """Future publication failures identify the operation without a debug dump."""
+        with patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": ""}):
+            gh = rc.GitHub(REPO)
+        with (
+            patch.object(
+                rc.subprocess,
+                "run",
+                return_value=http_response(
+                    403, b"private body",
+                    "gh: Resource not accessible by integration (HTTP {status})",
+                ),
+            ),
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            gh.api("git/refs", "POST", {"private": "request body"})
+        self.assertIn("POST repos/example/project/git/refs: ", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
+
+
+class WorkflowPublicationTests(unittest.TestCase):
+    """Check historical-source permission preflight without performing writes."""
+
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.gh.default_head = "b" * 40
+
+    def test_current_source_does_not_download_workflow_inventories(self):
+        """The common current-HEAD path needs only repository and ref metadata."""
+        with patch.object(self.gh, "api", wraps=self.gh.api) as read:
+            rc.check_workflow_publication(self.gh, self.gh.default_head)
+        self.assertEqual(
+            [call.args[0] for call in read.call_args_list], ["", "git/ref/heads/main"]
+        )
+        self.assertEqual(self.gh.writes, [])
+
+    def test_workflow_directory_metadata_must_be_regular_and_unambiguous(self):
+        """Missing, replaced and truncated directory inventories fail closed."""
+        original = self.gh.github_directories[SHA][0]
+        cases = (
+            [],
+            {},
+            [None],
+            [original, original],
+            [original] * 1000,
+            [{**original, "type": "symlink"}],
+            [{**original, "type": "file"}],
+            [{**original, "name": "other"}],
+            [{**original, "path": ".github/other"}],
+            [{**original, "sha": "main"}],
+            [{**original, "sha": None}],
+        )
+        for sha in (SHA, self.gh.default_head):
+            for entries in cases:
+                with self.subTest(sha=sha, entries=entries):
+                    self.gh.github_directories[sha] = entries
+                    with self.assertRaises(rc.ReleaseError):
+                        rc.check_workflow_publication(self.gh, SHA)
+                    self.assertEqual(self.gh.writes, [])
+            self.gh.github_directories[sha] = [original]
+
+    def test_missing_directory_and_transport_errors_do_not_mean_equal_trees(self):
+        """A missing API resource cannot stand in for an empty workflow tree."""
+        original = self.gh.api
+        for error in (rc.GitHubError("HTTP 404", True), rc.GitHubError("HTTP 403")):
+            with self.subTest(error=str(error)):
+
+                def failed_directory(path, method="GET", body=None, failure=error):
+                    if path.startswith("contents/.github?"):
+                        raise failure
+                    return original(path, method, body)
+
+                with patch.object(self.gh, "api", side_effect=failed_directory):
+                    with self.assertRaises(rc.GitHubError):
+                        rc.check_workflow_publication(self.gh, SHA)
+                self.assertEqual(self.gh.writes, [])
+
+    def test_branch_change_during_workflow_lookup_is_rejected(self):
+        """The immutable tree comparison must still describe the fresh branch head."""
+        original = self.gh.api
+
+        def advanced(path, method="GET", body=None):
+            result = original(path, method, body)
+            if path == f"contents/.github?ref={'b' * 40}":
+                self.gh.default_head = "d" * 40
+            return result
+
+        with patch.object(self.gh, "api", side_effect=advanced):
+            with self.assertRaisesRegex(rc.ReleaseError, "changed during publication"):
+                rc.check_workflow_publication(self.gh, SHA)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_environment_flag_alone_does_not_authorize_historical_workflows(self):
+        """Only the successful token probe can grant the existing exception."""
+        self.gh.github_directories[self.gh.default_head][0]["sha"] = "d" * 40
+        with patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"}):
+            with self.assertRaisesRegex(rc.ReleaseError, "workflows differ"):
+                rc.check_workflow_publication(self.gh, SHA)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_publish_boundary_rechecks_before_creating_a_tag(self):
+        """A branch advance after the earlier check cannot strand a public tag."""
+        rc.check_workflow_publication(self.gh, SHA)
+        self.gh.github_directories[self.gh.default_head][0]["sha"] = "d" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            (stage / "package.bin").write_bytes(b"accepted bytes")
+            with self.assertRaisesRegex(rc.ReleaseError, "workflows differ"):
+                rc.publish(self.gh, "v1.2.3", SHA, stage, False, "")
+        self.assertEqual(self.gh.writes, [])
+        self.assertNotIn("v1.2.3", self.gh.refs)
+
+
 class TransportTests(unittest.TestCase):
     """Reject CLI argument and path injection before a subprocess can execute."""
 
@@ -691,7 +1486,7 @@ class TransportTests(unittest.TestCase):
         gh = rc.GitHub(REPO)
         body = {"body": "--hostname evil.com --clobber #label"}
         with patch.object(
-            rc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"{}")
+            rc.subprocess, "run", return_value=http_response()
         ) as command:
             gh.api("")
             gh.api("releases", "POST", body)
@@ -703,6 +1498,7 @@ class TransportTests(unittest.TestCase):
                 "api",
                 "--hostname",
                 "github.com",
+                "--include",
                 "--method",
                 "GET",
                 "--",
@@ -733,10 +1529,11 @@ class TransportTests(unittest.TestCase):
             "actions/runs/17/attempts/2/jobs",
             "actions/artifacts/40/zip",
             f"contents/{rc.POLICY}?ref={SHA}",
+            f"contents/.github?ref={SHA}",
             f"compare/{SHA}...feature%2Fbranch",
         ]
         with patch.object(
-            rc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"{}")
+            rc.subprocess, "run", return_value=http_response()
         ) as command:
             for path in paths:
                 gh.api(path)
@@ -776,11 +1573,11 @@ class TransportTests(unittest.TestCase):
                     patch.object(rc.subprocess, "run") as command,
                     self.assertRaises(rc.ReleaseError),
                 ):
-                    gh.upload(tag, path)
+                    gh.upload(tag, path, release_id=10)
                 command.assert_not_called()
 
     def test_upload_never_overwrites_or_retries_an_existing_asset(self):
-        """Keep the gh no-clobber default even when GitHub rejects an existing asset."""
+        """A conflicting asset cannot cause a second POST or an overwrite."""
         gh = rc.GitHub(REPO)
         with tempfile.TemporaryDirectory(prefix="release-promote-") as temp:
             asset = Path(temp) / "package.tar.gz"
@@ -795,21 +1592,190 @@ class TransportTests(unittest.TestCase):
                 ) as command,
                 self.assertRaises(rc.GitHubError),
             ):
-                gh.upload("v1.2.3", asset)
+                gh.upload("v1.2.3", asset, release_id=10)
             command.assert_called_once_with(
                 [
                     "gh",
-                    "release",
-                    "upload",
-                    "--repo",
-                    f"github.com/{REPO}",
-                    "--",
-                    "v1.2.3",
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "--include",
+                    "--method",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/octet-stream",
+                    "--input",
                     str(asset.resolve()),
+                    "--",
+                    f"https://uploads.github.com/repos/{REPO}/releases/10/assets?name=package.tar.gz",
                 ],
                 capture_output=True,
                 check=False,
+                timeout=rc.ASSET_UPLOAD_TIMEOUT,
             )
+
+    def test_upload_uses_known_id_and_encodes_asset_name_without_tag_lookup(self):
+        gh = rc.GitHub(REPO)
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / "package+arm64.tar.gz"
+            asset.write_bytes(b"package")
+            response = subprocess.CompletedProcess(
+                [],
+                0,
+                b"HTTP/2.0 201 Created\r\n\r\n"
+                + json.dumps(
+                    {
+                        "id": 91,
+                        "name": asset.name,
+                        "state": "uploaded",
+                        "size": 7,
+                    }
+                ).encode(),
+                b"",
+            )
+            with patch.object(rc.subprocess, "run", return_value=response) as command:
+                gh.upload(RC_TAG, asset, release_id=42)
+            command.assert_called_once()
+            args = command.call_args.args[0]
+            self.assertEqual(
+                args[-1],
+                f"https://uploads.github.com/repos/{REPO}/releases/42/assets?name=package%2Barm64.tar.gz",
+            )
+            self.assertNotIn(RC_TAG, args)
+            self.assertEqual(
+                Path(args[args.index("--input") + 1]).read_bytes(), b"package"
+            )
+
+    def test_upload_rejects_invalid_id_before_any_request(self):
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / "package.tar.gz"
+            asset.write_bytes(b"package")
+            gh = rc.GitHub(REPO)
+            for release_id in (0, -1, True, "01", "42/assets?other=1", None):
+                with (
+                    self.subTest(release_id=release_id),
+                    patch.object(rc.subprocess, "run") as command,
+                ):
+                    with self.assertRaises(rc.ReleaseError):
+                        gh.upload(RC_TAG, asset, release_id=release_id)
+                    command.assert_not_called()
+
+    def test_upload_timeout_is_not_retried_and_does_not_expose_output(self):
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / "package.tar.gz"
+            asset.write_bytes(b"package")
+            timeout = subprocess.TimeoutExpired(
+                ["private-path"], 900, output=b"private-body"
+            )
+            gh = rc.GitHub(REPO)
+            with patch.object(rc.subprocess, "run", side_effect=timeout) as command:
+                with self.assertRaises(rc.GitHubError) as caught:
+                    gh.upload(RC_TAG, asset, release_id=42)
+                command.assert_called_once()
+            self.assertNotIn("private", str(caught.exception))
+            self.assertNotIn(temp, str(caught.exception))
+
+    def test_upload_requires_created_matching_complete_asset(self):
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / "package.tar.gz"
+            asset.write_bytes(b"package")
+            expected = {"id": 91, "name": asset.name, "state": "uploaded", "size": 7}
+            variants = [
+                (200, expected),
+                (201, []),
+                (201, {**expected, "id": 0}),
+                (201, {**expected, "name": "wrong.tar.gz"}),
+                (201, {**expected, "state": "starter"}),
+                (201, {**expected, "size": 6}),
+                (201, {**expected, "size": True}),
+            ]
+            for status, body in variants:
+                response = subprocess.CompletedProcess(
+                    [],
+                    0,
+                    f"HTTP/2.0 {status} Response\r\n\r\n".encode()
+                    + json.dumps(body).encode(),
+                    b"",
+                )
+                gh = rc.GitHub(REPO)
+                with (
+                    self.subTest(status=status, body=body),
+                    patch.object(
+                        rc.subprocess, "run", return_value=response
+                    ) as command,
+                ):
+                    with self.assertRaises(rc.ReleaseError):
+                        gh.upload(RC_TAG, asset, release_id=42)
+                    command.assert_called_once()
+
+    def test_upload_parse_failure_keeps_draft_and_reports_safe_asset_context(self):
+        """A committed upload with a broken response must not be retried or published."""
+        gh = FakeGitHub()
+        client = rc.GitHub(REPO)
+        tag = "v1.2.3-beta.7"
+
+        def accepted_upload_then_failed_response(upload_tag, path, *, release_id):
+            FakeGitHub.upload(gh, upload_tag, path, release_id=release_id)
+            client.upload(upload_tag, path, release_id=release_id)
+
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / rc.MANIFEST
+            asset.write_bytes(b"private package bytes")
+            with (
+                # Deliberate test credential, never used for authentication.
+                patch.dict(os.environ, {"GH_TOKEN": "private-token-fixture"}),  # nosec B105
+                patch.object(
+                    gh, "upload", side_effect=accepted_upload_then_failed_response
+                ) as upload,
+                patch.object(
+                    rc.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, b"private response body", b"unexpected end of JSON input"
+                    ),
+                ) as command,
+                self.assertRaises(rc.GitHubError) as error,
+            ):
+                rc.publish(gh, tag, SHA, Path(temp), True, "private release body")
+            release_id = next(
+                key
+                for key, release in gh.releases.items()
+                if release["tag_name"] == tag
+            )
+            self.assertTrue(gh.releases[release_id]["draft"])
+            self.assertEqual(len(gh.assets[release_id]), 1)
+            self.assertEqual(sum(write[0] == "upload" for write in gh.writes), 1)
+            self.assertFalse(any(write[1] == "PATCH" for write in gh.writes))
+            upload.assert_called_once_with(tag, asset, release_id=release_id)
+            command.assert_called_once()
+            self.assertNotIn("--clobber", command.call_args.args[0])
+            self.assertNotIn(temp, str(error.exception))
+            self.assertNotIn("private", str(error.exception))
+            self.assertEqual(
+                str(error.exception),
+                f"upload {tag} {asset.name}: unexpected end of JSON input",
+            )
+
+    def test_upload_unconfirmed_http_response_is_never_retried(self):
+        """A successful CLI exit alone cannot confirm the committed asset."""
+        with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
+            asset = Path(temp) / "package.tar.gz"
+            asset.write_bytes(b"package")
+            for stdout in (None, b"private response body", b"HTTP/2.0 201 Created\r\n"):
+                response = subprocess.CompletedProcess([], 0, stdout, b"")
+                gh = rc.GitHub(REPO)
+                with (
+                    self.subTest(stdout=stdout),
+                    patch.object(
+                        rc.subprocess, "run", return_value=response
+                    ) as command,
+                ):
+                    with self.assertRaises(rc.GitHubError) as error:
+                        gh.upload(RC_TAG, asset, release_id=42)
+                    command.assert_called_once()
+                    self.assertIn(f"upload {RC_TAG} {asset.name}", str(error.exception))
+                    self.assertNotIn("private response body", str(error.exception))
+                    self.assertNotIn(temp, str(error.exception))
 
     def test_canonical_numeric_fields_remain_ascii(self):
         """Reject Unicode digits after adopting concise regexes with ASCII flags."""
@@ -927,7 +1893,7 @@ class OfflineValidationTests(unittest.TestCase):
             else:
                 self.assertIn("Accept: application/octet-stream", command)
                 data = b"release asset"
-            return subprocess.CompletedProcess(command, 0, data)
+            return http_response(stdout=data)
 
         with patch.object(rc.subprocess, "run", side_effect=service):
             self.assertEqual(gh.binary("actions/artifacts/40/zip"), b"zip archive")
@@ -1053,18 +2019,16 @@ class OfflineValidationTests(unittest.TestCase):
             return_value=subprocess.CompletedProcess(
                 [],
                 0,
-                json.dumps(
-                    [
-                        {"jobs": [{"name": "build"}]},
-                        {"jobs": [{"name": "Release gate"}]},
-                    ]
-                ).encode(),
+                http_response(stdout=b'{"jobs":[{"name":"build"}]}').stdout
+                + b"\n"
+                + http_response(stdout=b'{"jobs":[{"name":"Release gate"}]}').stdout,
             ),
         ) as command:
             jobs = gh.pages("actions/runs/17/attempts/1/jobs", "jobs")
         self.assertEqual([job["name"] for job in jobs], ["build", "Release gate"])
         self.assertIn("--paginate", command.call_args.args[0])
-        self.assertIn("--slurp", command.call_args.args[0])
+        self.assertNotIn("--slurp", command.call_args.args[0])
+        self.assertIn("--include", command.call_args.args[0])
 
     def test_permission_errors_do_not_masquerade_as_absent_tags(self):
         """Permission errors do not masquerade as absent tags."""
@@ -1074,6 +2038,649 @@ class OfflineValidationTests(unittest.TestCase):
             self.assertRaises(rc.GitHubError),
         ):
             gh.optional("git/ref/tags/v1.2.3")
+
+
+class ExecutingRunStatusTests(unittest.TestCase):
+    """Exercise delayed aggregate status with real provenance/execution guards."""
+
+    def setUp(self):
+        # pylint: disable-next=consider-using-with
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.event = directory / "event.json"
+        self.event.write_text(json.dumps({"inputs": {"channel": "stable"}}))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTIONS": "true",
+                    "GITHUB_REPOSITORY": REPO,
+                    "GITHUB_RUN_ID": "99",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_WORKFLOW_REF": f"{REPO}/{rc.WORKFLOW}@refs/heads/main",
+                    "GITHUB_EVENT_PATH": str(self.event),
+                },
+            )
+        )
+        self.checkout = self.enterContext(
+            patch.object(rc, "checked_out_sha", return_value=SHA)
+        )
+        self.gh = FakeGitHub()
+        self.now = 0
+        self.enterContext(
+            patch.object(rc.time, "monotonic", side_effect=lambda: self.now)
+        )
+        self.sleep = self.enterContext(
+            patch.object(rc.time, "sleep", side_effect=self.advance)
+        )
+
+    def advance(self, seconds):
+        """Move a fake monotonic clock without real sleeps."""
+        self.now += seconds
+
+    def wait(self, gate=False):
+        """Use the exact current run binding with an independently tested gate."""
+        return rc.wait_for_executing_run(
+            self.gh, 99, "stable", self.gh.info, SHA, 1, gate=gate
+        )
+
+    def test_gate_metadata_must_catch_up_after_the_run_becomes_active(self):
+        """A running publisher can precede its prerequisite's jobs API update."""
+        ready = self.gh.jobs[0]
+        snapshots = (
+            [[]]
+            + [
+                [{**ready, "status": status, "conclusion": None}]
+                for status in (
+                    "queued",
+                    "requested",
+                    "pending",
+                    "waiting",
+                    "in_progress",
+                )
+            ]
+            + [[ready]]
+        )
+        with (
+            patch.object(self.gh, "api", return_value=run(99, False)) as api,
+            patch.object(self.gh, "pages", side_effect=snapshots) as pages,
+        ):
+            result = self.wait(gate=True)
+        self.assertEqual(result["status"], "in_progress")
+        self.assertEqual(api.call_count, len(snapshots))
+        self.assertEqual(self.checkout.call_count, len(snapshots))
+        self.assertEqual(self.now, 2 * (len(snapshots) - 1))
+        for call in pages.call_args_list:
+            self.assertEqual(call.args, ("actions/runs/99/attempts/1/jobs", "jobs"))
+        self.assertEqual(self.gh.writes, [])
+
+    def test_run_and_gate_propagation_share_one_deadline(self):
+        """Becoming active must not restart the five-minute publication wait."""
+
+        def delayed_run(_path):
+            return {
+                **run(99, False),
+                "status": "queued" if self.now < 80 else "in_progress",
+            }
+
+        with (
+            patch.object(self.gh, "api", side_effect=delayed_run),
+            patch.object(self.gh, "pages", return_value=[]),
+            patch.object(rc.sys, "stderr", new_callable=io.StringIO),
+            self.assertRaisesRegex(rc.ReleaseError, "Release gate.*within 300 seconds"),
+        ):
+            self.wait(gate=True)
+        self.assertEqual(self.now, 300)
+        self.assertEqual(self.sleep.call_count, 150)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_slow_successful_read_cannot_exceed_the_shared_deadline(self):
+        """A final API call completing late must not silently extend the budget."""
+        for delayed_read in ("run", "gate"):
+            self.now = 0
+
+            def read_run(_path):
+                if delayed_read == "run":
+                    self.now = rc.EXECUTING_RUN_WAIT_SECONDS + 1
+                return run(99, False)
+
+            def read_gate(_path, _field):
+                if delayed_read == "gate":
+                    self.now = rc.EXECUTING_RUN_WAIT_SECONDS + 1
+                return self.gh.jobs
+
+            with (
+                self.subTest(delayed_read=delayed_read),
+                patch.object(self.gh, "api", side_effect=read_run),
+                patch.object(self.gh, "pages", side_effect=read_gate),
+                self.assertRaisesRegex(rc.ReleaseError, "within 300 seconds"),
+            ):
+                self.wait(gate=True)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_invalid_or_unsuccessful_gate_is_never_polled_into_success(self):
+        """Only absent or consistent nonterminal metadata may be retried."""
+        ready = self.gh.jobs[0]
+        snapshots = [
+            [{**ready, "conclusion": conclusion}]
+            for conclusion in (
+                "failure",
+                "skipped",
+                "cancelled",
+                "timed_out",
+                "action_required",
+                "neutral",
+                None,
+            )
+        ] + [
+            [ready, ready],
+            [{**ready, "head_sha": "b" * 40}],
+            [{**ready, "status": "queued", "head_sha": "b" * 40, "conclusion": None}],
+            [{**ready, "status": "unknown", "conclusion": None}],
+            [{**ready, "status": "queued", "conclusion": "failure"}],
+            [{**ready, "status": None, "conclusion": None}],
+        ]
+        for snapshot in snapshots:
+            with (
+                self.subTest(snapshot=snapshot),
+                patch.object(self.gh, "api", return_value=run(99, False)),
+                patch.object(self.gh, "pages", return_value=snapshot) as pages,
+                self.assertRaises(rc.ReleaseError),
+            ):
+                self.wait(gate=True)
+            pages.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_gate_wait_rechecks_execution_identity_before_each_snapshot(self):
+        """An old pending gate cannot authorize a rerun or a different source."""
+        for change in ({"run_attempt": 2}, {"head_sha": "b" * 40}, {"id": 100}):
+            with (
+                self.subTest(change=change),
+                patch.object(
+                    self.gh,
+                    "api",
+                    side_effect=[run(99, False), {**run(99, False), **change}],
+                ) as api,
+                patch.object(self.gh, "pages", return_value=[]) as pages,
+                self.assertRaises(rc.ReleaseError),
+            ):
+                self.wait(gate=True)
+            self.assertEqual(api.call_count, 2)
+            pages.assert_called_once()
+        self.assertEqual(self.sleep.call_count, 3)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_completed_run_never_waits_for_missing_or_pending_gate(self):
+        """The propagation exception belongs only to the executing publisher."""
+        for snapshot in (
+            [],
+            [{**self.gh.jobs[0], "status": "queued", "conclusion": None}],
+        ):
+            data = run()
+            with (
+                self.subTest(snapshot=snapshot),
+                patch.object(self.gh, "pages", return_value=snapshot),
+            ):
+                with self.assertRaises(rc.ReleaseError):
+                    rc.validate_run(self.gh, data, self.gh.info, SHA, 1, completed=True)
+        self.sleep.assert_not_called()
+
+    def test_duplicate_gate_on_later_page_is_not_a_propagation_delay(self):
+        """Every page participates in the uniqueness check."""
+        client = rc.GitHub(REPO)
+        with (
+            patch.object(
+                client,
+                "request",
+                return_value=json.dumps(
+                    [{"jobs": self.gh.jobs}, {"jobs": self.gh.jobs}]
+                ).encode(),
+            ),
+            self.assertRaisesRegex(rc.ReleaseError, "Exactly one"),
+        ):
+            rc.release_gate_ready(client, 99, SHA, 1, allow_pending=True)
+        self.sleep.assert_not_called()
+
+    def test_transitional_states_require_a_fresh_in_progress_response(self):
+        """Neither queued nor waiting itself grants permission to publish."""
+        responses = [
+            {**run(99, False), "status": status}
+            for status in ("queued", "requested", "pending", "waiting", "in_progress")
+        ]
+        responses[-1]["updated_at"] = "fresh-response"
+        with patch.object(self.gh, "api", side_effect=responses) as api:
+            result = self.wait()
+        self.assertEqual(result, responses[-1])
+        self.assertEqual(api.call_count, 5)
+        self.assertEqual(self.checkout.call_count, 5)
+        self.assertEqual(self.sleep.call_count, 4)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_running_publication_survives_aggregate_delay_beyond_one_minute(self):
+        """An executing job can see stale aggregate status beyond the old limit."""
+        responses = [{**run(99, False), "status": "queued"} for _ in range(40)] + [
+            run(99, False)
+        ]
+        with (
+            patch.object(self.gh, "api", side_effect=responses) as api,
+            patch.object(rc.sys, "stderr", new_callable=io.StringIO) as diagnostics,
+        ):
+            result = self.wait()
+        self.assertEqual(result["status"], "in_progress")
+        self.assertEqual(self.now, 80)
+        self.assertEqual(api.call_count, 41)
+        self.assertEqual(self.checkout.call_count, 41)
+        self.assertEqual(diagnostics.getvalue().count("Waiting for Actions run"), 1)
+        self.assertIn("attempt 1", diagnostics.getvalue())
+        self.assertEqual(self.gh.writes, [])
+
+    def test_extended_wait_still_rejects_changed_attempt(self):
+        """The extra wait never authorizes a response from a later rerun."""
+        responses = [{**run(99, False), "status": "queued"} for _ in range(40)] + [
+            {**run(99, False), "run_attempt": 2}
+        ]
+        with (
+            patch.object(self.gh, "api", side_effect=responses),
+            self.assertRaisesRegex(rc.ReleaseError, "attempt mismatch"),
+        ):
+            self.wait()
+        self.assertEqual(self.now, 80)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_every_refreshed_identity_field_is_rechecked(self):
+        """A newly active response cannot swap a run, source, workflow or attempt."""
+        changes = [
+            {"id": 100},
+            {"run_attempt": 2},
+            {"head_sha": "b" * 40},
+            {"path": ".github/workflows/other.yml"},
+            {"head_branch": "feature"},
+            {"event": "push"},
+            {"repository": {"full_name": "fork/project"}},
+            {"head_repository": {"full_name": "fork/project"}},
+        ]
+        for change in changes:
+            with (
+                self.subTest(change=change),
+                patch.object(
+                    self.gh,
+                    "api",
+                    side_effect=[
+                        {**run(99, False), "status": "waiting"},
+                        {**run(99, False), **change},
+                    ],
+                ) as api,
+            ):
+                previous = self.sleep.call_count
+                with self.assertRaises(rc.ReleaseError):
+                    self.wait()
+                self.assertEqual(api.call_count, 2)
+                self.assertEqual(self.sleep.call_count, previous + 1)
+                self.assertEqual(self.gh.writes, [])
+
+    def test_execution_checkout_is_rechecked_after_wait(self):
+        """The checked-out source remains bound after an aggregate-state delay."""
+        with (
+            patch.object(
+                self.gh,
+                "api",
+                side_effect=[{**run(99, False), "status": "queued"}, run(99, False)],
+            ),
+            patch.object(rc, "checked_out_sha", side_effect=[SHA, "b" * 40]),
+            self.assertRaisesRegex(rc.ReleaseError, "Checkout"),
+        ):
+            self.wait()
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_terminal_or_unknown_state_fails_without_sleep(self):
+        """Cancelled/completed/unknown executions are never polled into permission."""
+        states = [
+            ("completed", "success"),
+            ("completed", "failure"),
+            ("completed", "cancelled"),
+            ("cancelled", None),
+            ("unknown", None),
+            ("waiting", "failure"),
+            ("in_progress", "failure"),
+        ]
+        for status, conclusion in states:
+            with (
+                self.subTest(status=status, conclusion=conclusion),
+                patch.object(
+                    self.gh,
+                    "api",
+                    return_value={
+                        **run(99, False),
+                        "status": status,
+                        "conclusion": conclusion,
+                    },
+                ),
+                self.assertRaises(rc.ReleaseError),
+            ):
+                self.wait()
+        self.sleep.assert_not_called()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_timeout_is_bounded_and_does_not_publish(self):
+        """A perpetually stale API fails closed after exactly the bounded wait."""
+        with (
+            patch.object(
+                self.gh, "api", return_value={**run(99, False), "status": "waiting"}
+            ) as api,
+            self.assertRaisesRegex(
+                rc.ReleaseError, "within 300 seconds.*waiting.*99.*1"
+            ),
+        ):
+            self.wait()
+        self.assertEqual(self.now, 300)
+        self.assertEqual(api.call_count, 151)
+        self.assertEqual(self.sleep.call_count, 150)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_completed_candidate_validation_does_not_poll(self):
+        """Accepted RCs still require completed success on the exact attempt."""
+        with patch.object(self.gh, "api") as api:
+            rc.validate_run(self.gh, run(), self.gh.info, SHA, 1, completed=True)
+            for change in (
+                {"status": "queued"},
+                {"status": "waiting"},
+                {"conclusion": "failure"},
+                {"run_attempt": 2},
+            ):
+                candidate = {**run(), **change}
+                with self.subTest(change=change), self.assertRaises(rc.ReleaseError):
+                    rc.validate_run(
+                        self.gh,
+                        candidate,
+                        self.gh.info,
+                        SHA,
+                        1,
+                        completed=True,
+                    )
+            api.assert_not_called()
+        self.sleep.assert_not_called()
+
+
+class SupersededCandidateTests(unittest.TestCase):
+    """Use real API response fields to prove replacement without claiming release."""
+
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.source = {**run(99, False), "event": "push"}
+        self.head = "b" * 40
+        self.successor = {
+            **run(100, False),
+            "event": "push",
+            "head_sha": self.head,
+        }
+        self.gh.default_head = self.head
+        self.gh.successors = [self.successor]
+
+    def check(self, channel="beta"):
+        return rc.superseded_candidate(self.gh, self.gh.info, self.source, channel)
+
+    def test_current_head_always_uses_normal_publication(self):
+        self.gh.default_head = SHA
+        self.gh.successors = []
+        self.assertIsNone(self.check())
+        self.assertEqual(self.gh.writes, [])
+
+    def test_push_and_schedule_only_record_proven_supersession(self):
+        for event, channel in (("push", "beta"), ("schedule", "nightly")):
+            self.source["event"] = event
+            result = self.check(channel)
+            self.assertEqual(result["status"], "superseded")
+            self.assertEqual(result["source_sha"], SHA)
+            self.assertEqual(result["superseded_by"], self.head)
+            self.assertEqual(result["successor_run_id"], "100")
+            self.assertNotIn("manifest_path", result)
+            self.assertEqual(self.gh.writes, [])
+
+    def test_manual_dispatch_is_unchanged_even_at_older_source(self):
+        self.source["event"] = "workflow_dispatch"
+        with patch.object(self.gh, "api") as api:
+            for channel in ("beta", "nightly", "rc", "stable"):
+                self.assertIsNone(self.check(channel))
+            api.assert_not_called()
+
+    def test_successor_completion_is_not_a_publication_claim(self):
+        for status, conclusion in (("queued", None), ("completed", "failure")):
+            self.successor.update(status=status, conclusion=conclusion)
+            self.assertEqual(self.check()["status"], "superseded")
+
+    def test_missing_or_ambiguous_replacement_fails_closed(self):
+        for successors in ([], [self.successor, self.successor]):
+            self.gh.successors = successors
+            with self.assertRaisesRegex(rc.ReleaseError, "one proven replacement"):
+                self.check()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_forged_old_or_manual_replacement_fails_closed(self):
+        for change in (
+            {"repository": {"full_name": "other/repo"}},
+            {"head_repository": {"full_name": "other/repo"}},
+            {"head_branch": "other"},
+            {"head_sha": SHA},
+            {"path": ".github/workflows/other.yml"},
+            {"event": "workflow_dispatch"},
+            {"id": 99},
+            {"run_number": 99},
+            {"run_attempt": 0},
+            {"status": "unknown"},
+        ):
+            with self.subTest(change=change):
+                self.gh.successors = [{**self.successor, **change}]
+                with self.assertRaises(rc.ReleaseError):
+                    self.check()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_malformed_or_changed_ref_and_divergence_fail_closed(self):
+        original = self.gh.api
+        for bad_ref in (
+            {},
+            {"ref": "refs/heads/other"},
+            {"ref": "refs/heads/main", "object": {"type": "tag", "sha": self.head}},
+            {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "short"}},
+        ):
+
+            def malformed(path, method="GET", body=None):
+                return (
+                    bad_ref
+                    if path == "git/ref/heads/main"
+                    else original(path, method, body)
+                )
+
+            with patch.object(self.gh, "api", side_effect=malformed):
+                with self.assertRaisesRegex(
+                    rc.ReleaseError, "verify current default branch"
+                ):
+                    self.check()
+        for status in ("diverged", "behind", "identical"):
+
+            def divergent(path, method="GET", body=None):
+                if path.startswith("compare/"):
+                    return {"status": status, "merge_base_commit": {"sha": SHA}}
+                return original(path, method, body)
+
+            with patch.object(self.gh, "api", side_effect=divergent):
+                with self.assertRaises(rc.ReleaseError):
+                    self.check()
+        reads = 0
+
+        def changing(path, method="GET", body=None):
+            nonlocal reads
+            result = original(path, method, body)
+            if path == "git/ref/heads/main":
+                reads += 1
+                if reads > 1:
+                    result["object"]["sha"] = "c" * 40
+            return result
+
+        with patch.object(self.gh, "api", side_effect=changing):
+            with self.assertRaisesRegex(rc.ReleaseError, "changed while verifying"):
+                self.check()
+
+    def test_default_branch_rename_does_not_skip_against_an_old_branch(self):
+        original = self.gh.api
+
+        def renamed(path, method="GET", body=None):
+            value = original(path, method, body)
+            if path == "":
+                value["default_branch"] = "renamed"
+            return value
+
+        with patch.object(self.gh, "api", side_effect=renamed):
+            with self.assertRaisesRegex(rc.ReleaseError, "Default branch changed"):
+                self.check()
+
+    def test_unknown_api_response_and_errors_do_not_become_success(self):
+        original = self.gh.api
+        for response in (
+            {},
+            {"total_count": True, "workflow_runs": [self.successor]},
+            {"total_count": 101, "workflow_runs": [self.successor]},
+        ):
+
+            def invalid(path, method="GET", body=None):
+                if path.startswith("actions/workflows/"):
+                    return response
+                return original(path, method, body)
+
+            with patch.object(self.gh, "api", side_effect=invalid):
+                with self.assertRaises(rc.ReleaseError):
+                    self.check()
+        with patch.object(self.gh, "api", side_effect=rc.GitHubError("HTTP 403")):
+            with self.assertRaises(rc.GitHubError):
+                self.check()
+
+    def test_narrow_transport_accepts_only_the_fixed_successor_query(self):
+        client = rc.GitHub(REPO)
+        path = (
+            "actions/workflows/release-pipeline.yml/runs"
+            f"?branch=main&event=push&head_sha={self.head}&per_page=100"
+        )
+        result = http_response(stdout=b'{"total_count":0,"workflow_runs":[]}')
+        with patch.object(rc.subprocess, "run", return_value=result) as command:
+            client.api(path)
+            self.assertEqual(command.call_args.args[0][-1], f"repos/{REPO}/{path}")
+        for invalid in (
+            path.replace("event=push", "event=pull_request"),
+            path.replace("release-pipeline.yml", "other.yml"),
+        ):
+            with self.assertRaises(rc.ReleaseError):
+                client.api(invalid)
+
+
+class AtomicOutputTests(unittest.TestCase):
+    """Output replacement must preserve aliases and never publish partial bytes."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.output = self.root / "evidence.json"
+        self.before = b"existing output\n"
+        self.after = b'{"verified":"exact bytes"}\n'
+
+    def test_create_and_overwrite_preserve_exact_bytes_and_existing_mode(self):
+        rc.atomic_write_bytes(self.output, self.before)
+        if os.name == "posix":
+            self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+        self.output.chmod(0o640)
+        rc.atomic_write_bytes(self.output, self.after)
+        self.assertEqual(self.output.read_bytes(), self.after)
+        self.assertEqual(rc.digest(self.output.read_bytes()), rc.digest(self.after))
+        if os.name == "posix":
+            self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_hardlink_replacement_preserves_other_name_and_bytes(self):
+        original = self.root / "outside.json"
+        original.write_bytes(self.before)
+        os.link(original, self.output)
+        rc.atomic_write_bytes(self.output, self.after)
+        self.assertEqual(original.read_bytes(), self.before)
+        self.assertEqual(self.output.read_bytes(), self.after)
+        self.assertNotEqual(original.stat().st_ino, self.output.stat().st_ino)
+        self.assertEqual(original.stat().st_nlink, 1)
+
+    def test_symlink_dangling_symlink_directory_and_fifo_fail_closed(self):
+        original = self.root / "outside.json"
+        original.write_bytes(self.before)
+        kinds = ["symlink", "dangling", "directory"]
+        if hasattr(os, "mkfifo"):
+            kinds.append("fifo")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                output = self.root / kind
+                if kind == "directory":
+                    output.mkdir()
+                elif kind == "fifo":
+                    os.mkfifo(output)
+                else:
+                    output.symlink_to(
+                        original if kind == "symlink" else self.root / "missing"
+                    )
+                with self.assertRaisesRegex(ValueError, "plain file"):
+                    rc.atomic_write_bytes(output, self.after)
+                self.assertEqual(original.read_bytes(), self.before)
+                self.assertFalse((self.root / "missing").exists())
+                self.assertEqual(list(self.root.glob(".release-output-*")), [])
+
+    def test_failed_write_flush_or_replace_preserves_old_output_and_cleans_staging(
+        self,
+    ):
+        original_fdopen = os.fdopen
+
+        @contextmanager
+        def partial_write(fd, mode):
+            with original_fdopen(fd, mode) as handle:
+
+                def fail(data):
+                    handle.write(data[:5])
+                    raise OSError("injected partial write")
+
+                writer = Mock(wraps=handle)
+                writer.write.side_effect = fail
+                yield writer
+
+        for operation, replacement in (
+            ("fdopen", partial_write),
+            ("fsync", OSError("injected flush failure")),
+            ("replace", OSError("injected replacement failure")),
+        ):
+            with self.subTest(operation=operation):
+                self.output.write_bytes(self.before)
+                with (
+                    patch.object(rc.os, operation, side_effect=replacement),
+                    self.assertRaises(OSError),
+                ):
+                    rc.atomic_write_bytes(self.output, self.after)
+                self.assertEqual(self.output.read_bytes(), self.before)
+                self.assertEqual(list(self.root.iterdir()), [self.output])
+
+    def test_symlink_inserted_during_staging_is_rejected_without_target_write(self):
+        original = self.root / "outside.json"
+        original.write_bytes(self.before)
+        self.output.write_bytes(b"old output")
+        fsync = os.fsync
+
+        def swap(fd):
+            fsync(fd)
+            self.output.unlink()
+            self.output.symlink_to(original)
+
+        with (
+            patch.object(rc.os, "fsync", side_effect=swap),
+            self.assertRaisesRegex(ValueError, "plain file"),
+        ):
+            rc.atomic_write_bytes(self.output, self.after)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(original.read_bytes(), self.before)
+        self.assertEqual(list(self.root.glob(".release-output-*")), [])
 
 
 if __name__ == "__main__":

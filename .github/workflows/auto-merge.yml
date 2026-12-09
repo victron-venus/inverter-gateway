@@ -1,29 +1,62 @@
+# Trusted default-branch metadata only; never execute pull-request source.
 name: Auto Merge PRs
 
-# Same-repository PRs bootstrap from the branch; forks use trusted base metadata.
-# Never check out or execute pull request code.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited, converted_to_draft]
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited, converted_to_draft]
+  workflow_run:
+    workflows: ["Auto Approve PRs", "CodeRabbit Review Requests", "Quality gate"]
+    types: [completed]
+  status:
+  check_run:
+    types: [completed]
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: write
 
+# Keep each withdrawal event independent of coalesced ordinary evaluations.
 concurrency:
-  group: '${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number }}'
-  cancel-in-progress: true
+  group: automerge-reviewed-${{ github.repository }}-${{ ((github.event.action == 'unlabeled' && github.event.label.name == 'automerge') || github.event.action == 'converted_to_draft' || (github.event.action == 'edited' && github.event.changes.base && github.event.pull_request.base.ref != github.event.repository.default_branch)) && github.run_id || 'state' }}
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
+    permissions:
+      contents: read
+      pull-requests: write
     if: >-
-      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository)) &&
-      contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login) &&
-      contains(github.event.pull_request.labels.*.name, 'automerge') &&
-      !github.event.pull_request.draft
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@3d88973b6ff0d8895f98e608d66c2815a47e5dff
+      (github.event_name == 'pull_request_target' &&
+       !((github.event.action == 'unlabeled' && github.event.label.name == 'automerge') || github.event.action == 'converted_to_draft' || (github.event.action == 'edited' && github.event.changes.base && github.event.pull_request.base.ref != github.event.repository.default_branch)) &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == github.event.repository.default_branch &&
+       contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login)) ||
+      (contains(fromJSON('["workflow_run","status","check_run","schedule","workflow_dispatch"]'), github.event_name) &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@815827a27674ca813f66757fbdba2ac60e729e26 # main
+    with:
+      reviewed-merge: true
+      reviewed-single-pass: true
+      allow-dependabot-actions-review: true
+      allow-owned-bot-actions-review: true
+      required-status-checks: "CI gate,CodeQL,SonarCloud Code Analysis"
+    secrets:
+      BOT_PAT: ${{ secrets.BOT_PAT }}
+
+  withdraw-auto-merge:
+    permissions:
+      contents: read
+      pull-requests: write
+    # Cancellation only, including existing fork requests and base retargets.
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event.action == 'unlabeled' && github.event.label.name == 'automerge') || github.event.action == 'converted_to_draft' || (github.event.action == 'edited' && github.event.changes.base && github.event.pull_request.base.ref != github.event.repository.default_branch)) &&
+      contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login)
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@815827a27674ca813f66757fbdba2ac60e729e26 # main
+    with:
+      withdrawal-only: true
     secrets:
       BOT_PAT: ${{ secrets.BOT_PAT }}

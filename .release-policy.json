@@ -2,7 +2,8 @@
   "version_file": "Cargo.toml",
   "validation_workflows": [
     "ci.yml",
-    "codeql.yml"
+    "codeql.yml",
+    "dependency-review.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -36,6 +37,12 @@
         "format": "cargo-lock",
         "value": "package",
         "package": "inverter-gateway"
+      },
+      {
+        "path": "fuzz/Cargo.lock",
+        "format": "cargo-lock",
+        "value": "package",
+        "package": "inverter-gateway"
       }
     ],
     "artifacts": [
@@ -55,8 +62,37 @@
           "org.opencontainers.image.version"
         ],
         "value": "package"
+      },
+      {
+        "path": "inverter-gateway-container-smoke.json",
+        "format": "json",
+        "value": "package",
+        "field": "version"
       }
     ],
-    "toolkit_revision": "5671b9a05817576a8ae6bd69cacfb3202c60ad0a"
+    "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+    "required_build_receipts": [
+      "release-inputs-container.json",
+      "release-inputs-server.json"
+    ]
+  },
+  "single_entry_ci": true,
+  "release_notes": "CHANGELOG.md",
+  "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+  "fuzzing": {
+    "toolkit_ref": "815827a27674ca813f66757fbdba2ac60e729e26"
+  },
+  "change_scope": {
+    "documentation_paths": [
+      "FUZZING.md",
+      "GOVERNANCE.md",
+      "architecture.md"
+    ],
+    "required_paths": [
+      "CHANGELOG.md"
+    ],
+    "always_validate_workflows": [
+      "codeql.yml"
+    ]
   }
 }
