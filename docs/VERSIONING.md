@@ -23,6 +23,13 @@ PR for that version. Without `--pr`, the declared source files are edited locall
 No command commits unrelated files, pushes the default branch, or creates a
 public release. Normal project checks still apply to the preparation PR.
 
+After the stable tag for a committed base exists, automatic push betas report
+`version-required` before allocating a plan or building packages. The full quality
+and security checks still run, and their failures still fail the release gate.
+No candidate is published. Prepare and merge the next base version to resume beta
+publication. Explicit beta/RC requests still reject an occupied stable base;
+scheduled nightlies keep their existing behavior.
+
 Only owned fields change: JSON/TOML fields, the named package's lock entries,
 text versions, declared Python constants, and native configuration fields.
 Unrelated dependencies and independently versioned components are preserved.
@@ -48,17 +55,45 @@ by this implementation.
 
 SemVer prereleases map to Python PEP 440 where declared. Apple marketing versions
 remain numeric; the product UI can independently use the full embedded identity.
+Python nightlies use `X.Y.Z.dev<run_id * 1000000 + attempt>`: attempts must be
+below one million and the numeric component must fit `uv`'s unsigned 64-bit
+limit (at most `2**64 - 2`). This preserves run/attempt ordering and uniqueness
+without a local suffix. The full tag and frozen plan retain the UTC timestamp.
+The former concatenated timestamp/run/attempt projection exceeded that limit;
+do not reuse previously produced package receipts after changing the recipe.
 Native counters must be seeded above existing compatible published values.
 The Apple build projection uses bounded numeric components; changing an older,
 incompatible build-number format needs a reviewed platform migration.
 
+Tauri applications that build Windows MSI packages must project the numeric
+`base` version into `tauri.conf.json`. Keep the `full` candidate in owned package
+manifests and expose the frozen plan identity to the UI/runtime, so beta and RC
+labels remain visible without putting an unsupported prerelease string in MSI
+metadata. Tauri can serialize Cargo manifests with LF while preparing a build;
+because receipts intentionally compare exact input bytes after packaging, keep
+those checkout bytes stable on Windows:
+
+```gitattributes
+src-tauri/Cargo.toml text eol=lf
+src-tauri/Cargo.lock text eol=lf
+```
+
 ## Durable allocation and retries
 
-The repository's dedicated `release-version-state` branch contains only the
-allocator's logical state file, `release-version-state.json` (the branch starts
-at the first source commit). GitHub's Contents API blob-SHA compare-and-swap
-serializes allocations. Conflicts fail; they never silently rename a compiled
-candidate. This metadata branch is not a release/deployment trigger.
+The repository's dedicated `release-version-state` branch stores the allocator's
+logical state in `release-version-state.json`. It starts at the source commit
+used for the first allocation, so its tree also contains that commit's files;
+the allocator changes only the JSON ledger. GitHub's Contents API blob-SHA
+compare-and-swap serializes allocations. Conflicts fail; they never silently
+rename a compiled candidate. This metadata branch is not a release/deployment
+trigger.
+
+Keep this branch separate from ordinary development-branch cleanup. It is
+expected to appear behind the default branch: the inherited source tree is not
+an unfinished implementation. Do not open a pull request to merge it, update it
+from `main`, rebase it, or delete it after a release. The release workflow reads
+and writes the ledger on this exact branch; copying its file into `main` does
+not replace that state. Exclude it from stale-branch deletion automation.
 
 A reservation is keyed by Actions run ID and bound to the source, policy, channel,
 base, and accepted RC when applicable. Rerunning that run reuses the plan; a new
@@ -74,6 +109,36 @@ publishable again. A failed publication consumes the number and needs a new run;
 if it already created the stable tag, that immutable tag also prevents a same-base
 retry. Investigate the partial publication before preparing a new base. Removing
 the ledger file from an existing state branch fails closed.
+
+Deleting the entire branch is different: the allocator can mistake it for a
+repository that has never allocated a version and initialize a new ledger.
+Existing tags do not recover all reserved build numbers or the publication
+floor. If the branch is lost, pause release allocation and restore the most
+recent complete ledger from a trusted commit or backup. Before resuming,
+confirm that its counter, publication floor and plans preserve every previously
+issued reservation and publication; an older valid snapshot is insufficient.
+If completeness cannot be established, keep allocation paused. Do not reset
+counters or discard reservations from failed runs to make the branch look current.
+
+## Automatic nightly publication reuse
+
+Versioned repositories still allocate a fresh plan and run all required checks,
+current security scans and the complete nightly build matrix. This preserves
+coverage of mutable base images, downloaded packages and hosted toolchains even
+when the source commit is unchanged. After the Release gate and new build receipts
+pass, a scheduled nightly can report `reused` instead of publishing duplicate
+GitHub release assets. It requires a published beta, RC or stable with the exact
+same source, policy and base version, successful originating CI/Release gates,
+retained immutable Actions evidence, and matching asset sizes and digests.
+
+Only publication is skipped: the new build artifacts remain in Actions under
+normal adapter retention. No new release/tag or promotion evidence is created,
+and the publication floor stays unchanged so this nightly does not invalidate the
+accepted RC. The allocated build number remains reserved; gaps are intentional.
+Manual nightly requests, new sources, and missing, expired or unverifiable prior
+evidence follow normal publication. Failed current checks/builds still fail the
+run. This does not reset an existing floor or restore an already obsolete RC;
+those still require a new RC. Legacy repositories retain their existing behavior.
 
 ## Checking the packages
 
@@ -94,8 +159,16 @@ the installed scripts; Git metadata, symlink escapes and existing output files
 are rejected. The receipt also rechecks declared source-file hashes after packaging.
 It records installed compiler/runtime versions and GitHub runner image identifiers
 per platform; final-build compares
-these with the accepted RC and rejects toolchain drift. Floating runner/toolchain
-updates therefore require a fresh RC instead of silently changing final inputs.
+these with the accepted RC and rejects toolchain drift. Failure diagnostics cover
+all platform receipts in deterministic order, with field paths, missing fields
+and changed types; receipt values are withheld. Diagnostics show at most 100 field
+differences, count any omitted differences, and redact unsafe or oversized labels.
+Receipt inventory, byte integrity and JSON failures still stop verification.
+Floating runner image rollouts can give successive jobs different `ImageVersion`
+values, so a new RC alone does not guarantee matching final-build inputs. Inspect
+the verified RC and final receipts and runner/toolchain availability before
+starting another RC/final cycle. Exact equality remains required for publication;
+the diagnostic does not permit dropping fields or overriding the receipt.
 It additionally reads all metadata targets declared in `versioning.artifacts`;
 each declared pattern must match a real package in the complete matrix.
 

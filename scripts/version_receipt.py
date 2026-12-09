@@ -16,11 +16,69 @@ import os
 import re
 import shutil
 import stat
-import subprocess
+
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
+from typing import cast
 
-import version_plan
+if __package__:
+    from . import version_plan
+    from .release_control import stream_identity
+else:
+    import version_plan
+    from release_control import stream_identity
+
+DETACHED_PROVENANCE_REQUIRED = False
+MAX_RECEIPT_BYTES = 2_000_000
+
+
+def producer_identity(
+    repository: str, run_id: int, run_attempt: int, source_sha: str
+) -> dict[str, object]:
+    """Validate the independently supplied workflow identity of a package."""
+    if (
+        not isinstance(repository, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        or any(part in {".", ".."} for part in repository.split("/"))
+        or type(run_id) is not int or run_id <= 0
+        or type(run_attempt) is not int or run_attempt <= 0
+        or not isinstance(source_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", source_sha)
+    ):
+        raise ValueError("Invalid package producer identity")
+    return {
+        "repository": repository, "run_id": run_id,
+        "run_attempt": run_attempt, "source_sha": source_sha,
+    }
+
+
+def current_producer(source_sha: str) -> dict[str, object] | None:
+    """Capture Actions identity; local package inspection remains offline."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return None
+    values = [os.environ.get(name, "") for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
+    if any(not re.fullmatch(r"[1-9][0-9]*", value) for value in values):
+        raise ValueError("Missing or invalid Actions package producer identity")
+    return producer_identity(
+        os.environ.get("GITHUB_REPOSITORY", ""), int(values[0]), int(values[1]), source_sha
+    )
+
+
+def verify_producer_identity(
+    receipt: dict[str, object], expected: dict[str, object]
+) -> None:
+    """Reject missing, malformed or mismatched package execution identity."""
+    producer = receipt.get("producer")
+    if not isinstance(producer, dict) or set(producer) != set(expected):
+        raise ValueError("Receipt lacks current package producer identity")
+    checked = producer_identity(
+        producer["repository"], producer["run_id"],
+        producer["run_attempt"], producer["source_sha"],
+    )
+    if checked != expected:
+        raise ValueError("Receipt belongs to a different package producer attempt")
 
 
 def sha256(data: bytes) -> str:
@@ -33,7 +91,7 @@ def canonical(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
 
 
-def capture_toolchain() -> dict:
+def capture_toolchain() -> dict[str, str]:
     """Record the actual installed compiler/runtime versions used by the build."""
     result = {"platform": sys.platform, "python": sys.version.split()[0]}
     for name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH"):
@@ -48,7 +106,8 @@ def capture_toolchain() -> dict:
     ):
         executable = shutil.which(name)
         if executable:
-            checked = subprocess.run(
+            # Repository-controlled argv; no shell interpolation or external command text.
+            checked = subprocess.run(  # nosec B603
                 [executable, argument],
                 capture_output=True,
                 text=True,
@@ -62,27 +121,9 @@ def capture_toolchain() -> dict:
     return result
 
 
-def create_receipt(
-    plan_path: Path, inputs_path: Path, assets: Path, output: Path
-) -> dict:
-    """Attest inputs still present at the checkout containing the saved plan."""
-    plan = version_plan.validate_plan(json.loads(plan_path.read_text(encoding="utf-8")))
-    evidence = json.loads(inputs_path.read_text(encoding="utf-8"))
-    if evidence.get("plan_sha256") != version_plan.plan_digest(plan):
-        raise ValueError("Build inputs belong to a different release plan")
-    if evidence.get("source_sha") != plan["source_sha"] or not evidence.get("files"):
-        raise ValueError("Missing source-bound version inputs")
-    if evidence.get("effective_inputs_sha256") != version_plan.effective_inputs_digest(
-        evidence["files"]
-    ):
-        raise ValueError("Build input evidence digest mismatch")
-    if assets.is_symlink() or not assets.is_dir():
-        raise ValueError("Assets must be a regular directory")
-    if output.parent.resolve() != assets.resolve() or not re.fullmatch(
-        r"release-inputs-[A-Za-z0-9._-]+\.json", output.name
-    ):
-        raise ValueError("Receipt must have a unique release-inputs-TARGET.json name")
-    packages = []
+def receipt_packages(assets: Path) -> list[dict[str, object]]:
+    """Inventory a nonempty flat package directory without existing receipts."""
+    packages: list[dict[str, object]] = []
     seen = set()
     for path in sorted(assets.iterdir()):
         if path.name.startswith("release-inputs-") and path.suffix == ".json":
@@ -94,25 +135,61 @@ def create_receipt(
         ):
             raise ValueError("Unsafe or duplicate package name")
         seen.add(path.name.casefold())
-        data = path.read_bytes()
-        packages.append({"name": path.name, "size": len(data), "sha256": sha256(data)})
+        with path.open("rb") as stream:
+            identity = stream_identity(stream)
+        packages.append({"name": path.name, **identity})
     if not packages:
         raise ValueError("Cannot attest an empty package directory")
-    result = {**evidence, "artifacts": packages, "toolchain": capture_toolchain()}
-    verify_current_inputs(plan_path.parent, evidence["files"])
+    return packages
+
+
+def create_receipt(
+    plan_path: Path, inputs_path: Path, assets: Path, output: Path
+) -> dict[str, object]:
+    """Attest inputs still present at the checkout containing the saved plan."""
+    plan = version_plan.validate_plan(json.loads(plan_path.read_text(encoding="utf-8")))
+    evidence = cast(
+        dict[str, object], json.loads(inputs_path.read_text(encoding="utf-8"))
+    )
+    if evidence.get("plan_sha256") != version_plan.plan_digest(plan):
+        raise ValueError("Build inputs belong to a different release plan")
+    if evidence.get("source_sha") != plan["source_sha"] or not evidence.get("files"):
+        raise ValueError("Missing source-bound version inputs")
+    if evidence.get("effective_inputs_sha256") != version_plan.effective_inputs_digest(
+        cast(list[dict[str, object]], evidence["files"])
+    ):
+        raise ValueError("Build input evidence digest mismatch")
+    if assets.is_symlink() or not assets.is_dir():
+        raise ValueError("Assets must be a regular directory")
+    if output.parent.resolve() != assets.resolve() or not re.fullmatch(
+        r"release-inputs-[A-Za-z0-9._-]+\.json", output.name
+    ):
+        raise ValueError("Receipt must have a unique release-inputs-TARGET.json name")
+    packages = receipt_packages(assets)
+    result: dict[str, object] = {
+        **evidence,
+        "artifacts": packages,
+        "toolchain": capture_toolchain(),
+    }
+    producer = current_producer(cast(str, plan["source_sha"]))
+    if producer is not None:
+        result["producer"] = producer
+    verify_current_inputs(
+        plan_path.parent, cast(list[dict[str, object]], evidence["files"])
+    )
     # Fail if a caller reuses an existing receipt path, including a symlink.
     with output.open("x", encoding="utf-8") as stream:
         stream.write(canonical(result).decode())
     return result
 
 
-def verify_current_inputs(root: Path, files: list[dict]) -> None:
+def verify_current_inputs(root: Path, files: list[dict[str, object]]) -> None:
     """Reject packaging changes to the exact version inputs captured before build."""
     root = root.resolve(strict=True)
     for item in files:
         # Reuse the synchronizer's confinement, symlink, hardlink and size checks.
         # pylint: disable-next=protected-access
-        path = version_plan._path(root, item["path"])
+        path = version_plan._path(root, cast(str, item["path"]))
         descriptor = os.open(
             path,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
@@ -135,13 +212,72 @@ def verify_current_inputs(root: Path, files: list[dict]) -> None:
             raise ValueError(f"Build input changed after version sync: {item['path']}")
 
 
-# Each branch rejects a distinct invalid receipt or missing payload condition.
-# pylint: disable-next=too-many-branches
+def verify_receipt_evidence(
+    receipt: dict[str, object],
+    plan: dict[str, object],
+    name: str,
+    policy: dict[str, object] | None,
+    expected_producer: dict[str, object] | None = None,
+) -> None:
+    """Validate a receipt's source, toolchain and frozen version projections."""
+    if receipt.get("plan_sha256") != version_plan.plan_digest(plan):
+        raise ValueError(f"Build used a different release plan: {name}")
+    if receipt.get("source_sha") != plan["source_sha"] or not receipt.get("files"):
+        raise ValueError("Receipt lacks source-bound version input evidence")
+    if expected_producer is not None:
+        verify_producer_identity(receipt, expected_producer)
+    if not isinstance(receipt.get("toolchain"), dict) or not cast(
+        dict[str, object], receipt["toolchain"]
+    ).get("python"):
+        raise ValueError("Receipt lacks actual build toolchain versions")
+    if receipt.get("effective_inputs_sha256") != version_plan.effective_inputs_digest(
+        cast(list[dict[str, object]], receipt["files"])
+    ):
+        raise ValueError("Receipt version input digest mismatch")
+    if policy is not None and {
+        item["path"] for item in cast(list[dict[str, object]], receipt["files"])
+    } != {
+        item["path"]
+        for item in cast(
+            list[dict[str, object]],
+            cast(dict[str, object], policy["versioning"])["files"],
+        )
+    }:
+        raise ValueError("Receipt does not cover every declared version source")
+    if policy is not None:
+        validate_input_fields(
+            cast(list[dict[str, object]], receipt["files"]), policy, plan
+        )
+
+
+def cover_receipt_artifacts(
+    receipt: dict[str, object],
+    expected: dict[str, dict[str, object]],
+    receipts: set[str],
+    covered: set[str],
+) -> None:
+    """Accept exact payload metadata once, refusing recursive receipt coverage."""
+    artifacts = receipt.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError("Empty receipt artifact inventory")
+    for artifact in cast(list[dict[str, object]], artifacts):
+        asset_name = cast(str, artifact.get("name"))
+        if asset_name in covered or asset_name in receipts:
+            raise ValueError("Payload has duplicate or recursive build coverage")
+        if expected.get(asset_name) != artifact:
+            raise ValueError(f"Receipt does not match staged payload: {asset_name}")
+        covered.add(asset_name)
+
+
 def verify_receipts(
-    directory: Path, plan: dict, payloads: list[dict], policy=None
-) -> list[dict]:
+    directory: Path,
+    plan: dict[str, object],
+    payloads: list[dict[str, object]],
+    policy: dict[str, object] | None = None,
+    expected_producer: dict[str, object] | None = None,
+) -> list[dict[str, object]]:
     """Require exactly one plan-bound build receipt for every staged payload."""
-    expected = {entry["name"]: entry for entry in payloads}
+    expected = {cast(str, entry["name"]): entry for entry in payloads}
     receipts = {
         name
         for name in expected
@@ -149,51 +285,55 @@ def verify_receipts(
     }
     if not receipts:
         raise ValueError("Versioned release has no build receipts")
-    covered = set()
-    results = []
+    covered: set[str] = set()
+    results: list[dict[str, object]] = []
     for name in sorted(receipts):
-        raw = (directory / name).read_bytes()
-        if len(raw) > 2_000_000:
+        with (directory / name).open("rb") as stream:
+            raw = stream.read(MAX_RECEIPT_BYTES + 1)
+        if len(raw) > MAX_RECEIPT_BYTES:
             raise ValueError("Oversized build receipt")
-        receipt = json.loads(raw)
-        if receipt.get("plan_sha256") != version_plan.plan_digest(plan):
-            raise ValueError(f"Build used a different release plan: {name}")
-        if receipt.get("source_sha") != plan["source_sha"] or not receipt.get("files"):
-            raise ValueError("Receipt lacks source-bound version input evidence")
-        if not isinstance(receipt.get("toolchain"), dict) or not receipt[
-            "toolchain"
-        ].get("python"):
-            raise ValueError("Receipt lacks actual build toolchain versions")
-        if receipt.get(
-            "effective_inputs_sha256"
-        ) != version_plan.effective_inputs_digest(receipt["files"]):
-            raise ValueError("Receipt version input digest mismatch")
-        if policy is not None and {item["path"] for item in receipt["files"]} != {
-            item["path"] for item in policy["versioning"]["files"]
-        }:
-            raise ValueError("Receipt does not cover every declared version source")
-        if policy is not None:
-            validate_input_fields(receipt["files"], policy, plan)
-        artifacts = receipt.get("artifacts")
-        if not isinstance(artifacts, list) or not artifacts:
-            raise ValueError("Empty receipt artifact inventory")
-        for artifact in artifacts:
-            asset_name = artifact.get("name")
-            if asset_name in covered or asset_name in receipts:
-                raise ValueError("Payload has duplicate or recursive build coverage")
-            if expected.get(asset_name) != artifact:
-                raise ValueError(f"Receipt does not match staged payload: {asset_name}")
-            covered.add(asset_name)
+        receipt = cast(dict[str, object], json.loads(raw))
+        verify_receipt_evidence(receipt, plan, name, policy, expected_producer)
+        cover_receipt_artifacts(receipt, expected, receipts, covered)
         results.append({"name": name, "sha256": sha256(raw), "inputs": receipt})
     if covered != set(expected) - receipts:
         raise ValueError("Some release payloads lack version input evidence")
+    if policy is not None and (DETACHED_PROVENANCE_REQUIRED or policy.get("detached_provenance")):
+        if __package__:
+            from .release_provenance import verify_all  # pylint: disable=import-outside-toplevel
+        else:
+            from release_provenance import verify_all  # pylint: disable=import-outside-toplevel
+
+        verify_all(directory, policy, plan, payloads)
     return results
 
 
-def validate_input_fields(files: list[dict], policy: dict, plan: dict) -> None:
+def verify_required_build_receipts(
+    receipts: list[dict[str, object]], policy: dict[str, object],
+) -> None:
+    """Require the source-declared package/signature set after RC evidence is split."""
+    required = version_plan.required_build_receipts(cast(dict[str, object], policy["versioning"]))
+    if required is None:
+        return
+    names = [cast(str, item["name"]) for item in receipts]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate authenticated build receipts")
+    if set(names) != set(required):
+        raise ValueError(
+            "Build receipt inventory differs from source policy: "
+            f"missing={sorted(set(required) - set(names))}, "
+            f"unexpected={sorted(set(names) - set(required))}"
+        )
+
+
+def validate_input_fields(
+    files: list[dict[str, object]], policy: dict[str, object], plan: dict[str, object]
+) -> None:
     """Check that receipts describe the declared projections, not just file names."""
-    expected = {}
-    for declaration in policy["versioning"]["files"]:
+    expected: dict[str, list[dict[str, object]]] = {}
+    for declaration in cast(
+        list[dict[str, object]], cast(dict[str, object], policy["versioning"])["files"]
+    ):
         value = {
             "format": declaration["format"],
             "field": declaration.get("field"),
@@ -201,7 +341,7 @@ def validate_input_fields(files: list[dict], policy: dict, plan: dict) -> None:
             "projection": declaration.get("value", "package"),
             "value": version_plan.projected_value(plan, declaration),
         }
-        expected.setdefault(declaration["path"], []).append(value)
+        expected.setdefault(cast(str, declaration["path"]), []).append(value)
     for file in files:
         fields = file.get("fields")
         if not isinstance(fields, list):
@@ -211,18 +351,23 @@ def validate_input_fields(files: list[dict], policy: dict, plan: dict) -> None:
                 key: item.get(key)
                 for key in ("format", "field", "package", "projection", "value")
             }
-            for item in fields
+            for item in cast(list[dict[str, object]], fields)
         ]
         if sorted(map(canonical, actual)) != sorted(
-            map(canonical, expected[file["path"]])
+            map(canonical, expected[cast(str, file["path"])])
         ):
             raise ValueError("Receipt field values do not match the frozen plan")
 
 
-def verify_declared_artifacts(directory: Path, policy: dict, plan: dict) -> list[dict]:
+def verify_declared_artifacts(
+    directory: Path, policy: dict[str, object], plan: dict[str, object]
+) -> list[dict[str, object]]:
     """The aggregate publisher must see every configured package metadata target."""
-    result = []
-    for declaration in policy["versioning"].get("artifacts", []):
+    result: list[dict[str, object]] = []
+    for declaration in cast(
+        list[dict[str, object]],
+        cast(dict[str, object], policy["versioning"]).get("artifacts", []),
+    ):
         pattern = declaration.get("path")
         if not isinstance(pattern, str) or "/" in pattern or "\\" in pattern:
             raise ValueError("Published artifact selectors must match flat asset names")
@@ -238,6 +383,16 @@ def verify_declared_artifacts(directory: Path, policy: dict, plan: dict) -> list
             inspected["path"] = path.name
             result.append(inspected)
     return result
+
+
+def check_cli_path_kind(resolved: Path, kind: str) -> None:
+    """Enforce input/output filesystem roles after path confinement."""
+    if kind == "file" and not resolved.is_file():
+        raise ValueError("CLI input must be a regular file")
+    if kind == "directory" and not resolved.is_dir():
+        raise ValueError("CLI assets must be a directory")
+    if kind == "new" and (resolved.exists() or not resolved.parent.is_dir()):
+        raise ValueError("CLI output must be a new file in an existing directory")
 
 
 def confined_cli_path(root: Path, value: Path, kind: str) -> Path:
@@ -261,12 +416,7 @@ def confined_cli_path(root: Path, value: Path, kind: str) -> Path:
         # Includes the synchronizer's regular-file, hardlink and metadata limits.
         # pylint: disable-next=protected-access
         return version_plan._path(root, relative.as_posix())
-    if kind == "file" and not resolved.is_file():
-        raise ValueError("CLI input must be a regular file")
-    if kind == "directory" and not resolved.is_dir():
-        raise ValueError("CLI assets must be a directory")
-    if kind == "new" and (resolved.exists() or not resolved.parent.is_dir()):
-        raise ValueError("CLI output must be a new file in an existing directory")
+    check_cli_path_kind(resolved, kind)
     return resolved
 
 

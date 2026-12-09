@@ -1,5 +1,18 @@
 # inverter-gateway
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15471/badge)](https://www.bestpractices.dev/en/projects/15471)
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](FUZZING.md)
+
+Public release candidates run bounded, isolated fuzz campaigns for energy-source
+configuration, controller command validation, and certificate key-strength parsing.
+See [fuzzing scope, reproduction,
+and release evidence](FUZZING.md).
+
+Dashboard ESS, inverter-control flags and discovered EV data are available over
+the same authenticated snapshot/SSE transport. See
+[dashboard control and EV telemetry](docs/dashboard-control-telemetry.md) for
+the `inverter` envelope, freshness rules and scoped header commands.
+
 Remote HTTPS/SSE gateway for a Victron Cerbo GX, fronted by Cloudflare
 Tunnel + Cloudflare Access. Subscribes to the local MQTT broker, exposes a
 curated JSON snapshot, streams changes over SSE, and accepts a whitelisted
@@ -11,7 +24,8 @@ Cloudflare Access + a bearer token, instead of talking to Cerbo MQTT on the LAN.
 
 The gateway also provides **`GET /v1/energy`**: normalized battery charge, solar
 power, daily solar yield, explicitly monitored warnings/alarms, per-source freshness,
-and shared English voice reports.
+and shared voice reports in English or Russian. English remains the default;
+request `GET /v1/energy?locale=ru` for deterministic Russian speech text.
 Alexa can consume it directly through its server adapter; Google Home can use
 Home Assistant as an optional adapter. Energy data and wording are owned here,
 so Home Assistant is not required as the telemetry source. Computation stays on
@@ -22,6 +36,26 @@ sources. Solar totals require explicit configuration; unavailable data is never
 converted to zero. Unconfigured or incomplete alarm monitoring never reports an
 all-clear result. Give voice adapters `GATEWAY_READ_TOKEN`, which cannot access
 command routes.
+
+The energy contract also provides an additive brief overview and optional
+configured AC-load, grid-flow and battery-power reports. The detailed five-report
+contract remains available. Flow fields are absent until explicitly configured;
+no source discovery, forecasting or additional Cerbo polling is introduced.
+Read [architecture.md](architecture.md) for responsibilities, authorization,
+freshness decisions, consumer compatibility and deployment order.
+
+```mermaid
+flowchart LR
+  Telemetry["Current-session MQTT telemetry"] --> Normalize["IGW source selection and freshness"]
+  Normalize --> Detailed["Detailed reports and brief overview"]
+  Config["Optional explicit flow sources"] --> Flow["AC consumption, grid and battery power"]
+  Normalize --> Flow
+  Detailed --> API["Read-only /v1/energy"]
+  Flow --> API
+  API --> Alexa["Alexa speech and APL"]
+  API --> Cast["NAS speech and Cast video"]
+  Google["Google via Matter and HA trigger"] --> Cast
+```
 
 <!-- ci-release-process:start -->
 ## Release process
@@ -52,8 +86,8 @@ flowchart LR
       Bridge["MQTT bridge<br/>N/&lt;portal&gt;/#"]
       WL["Command whitelist<br/>W/&lt;portal&gt;/…"]
     end
-    MQTT["Cerbo GX MQTT<br/>:1883"]
   end
+  MQTT["Separate Cerbo GX<br/>MQTT broker"]
 
   Desk --> Access
   Curl --> Access
@@ -82,6 +116,11 @@ open for probes and reports `mqtt_connected`.
 MQTT reconnects and telemetry processing continue when outbound requests back up;
 queued commands retain their topic, payload, and QoS. Gateway shutdown also remains
 responsive during broker outages. Commands still pending at shutdown are not persisted.
+
+Before opening listeners or starting MQTT, the gateway registers SIGINT and
+SIGTERM handlers on Unix, or a Ctrl-C handler on Windows. If registration fails,
+startup returns an error. Only a received signal is logged as a shutdown request;
+an unexpected signal-stream failure is returned as an error after cleanup.
 
 ## Endpoints
 
@@ -120,18 +159,27 @@ Returns `mqtt_connected` reflecting the live MQTT connection state:
 
 ## Configuration
 
-The Cerbo MQTT connection uses plain TCP, normally on port `1883`, over a trusted network. MQTT TLS is not configurable; selecting port `8883` alone does not enable TLS.
+HTTP remains available for existing installations. Enable native HTTPS alongside it with `HTTPS_BIND`, `GATEWAY_TLS_CERT_FILE`, and `GATEWAY_TLS_KEY_FILE`. Both listeners share the same bearer authorization, telemetry, SSE, and command allowlist. IGW does not redirect HTTP requests to HTTPS during migration.
+
+MQTT keeps its existing TCP default on port `1883`. Set `MQTT_TLS=1` to verify the broker certificate and hostname using system roots or `MQTT_CA_FILE`; with `MQTT_PORT` unset, TLS defaults to `8883`. Selecting port `8883` alone does not enable TLS. There is no certificate-verification bypass or fallback to TCP after TLS failure.
+
+See [transport security and the staged migration](docs/transport-security.md) for deployment, certificate requirements, and the client redirect policy. The gateway server does not make outbound HTTP requests or forward Cloudflare Access credentials; redirect restrictions must also be implemented in each client.
 
 | Env var | Default | Description |
 |---|---|---|
 | `MQTT_HOST` | — | Cerbo host (required) |
 | `MQTT_PORT` | `1883` | Cerbo MQTT port |
+| `MQTT_TLS` | `0` | Enable verified TLS with `1`/`true`; default port becomes `8883` when `MQTT_PORT` is unset |
+| `MQTT_CA_FILE` | system roots | Optional PEM trust anchor file; requires `MQTT_TLS=1` |
 | `MQTT_USERNAME` | — | Victron MQTT user |
 | `MQTT_PASSWORD` | — | Victron MQTT password |
 | `MQTT_CLIENT_ID` | `inverter-gateway` | MQTT client id |
 | `VICTRON_PORTAL_ID` | — | Portal id → builds `N/<portal_id>/` prefix automatically |
 | `VICTRON_TOPIC_PREFIX` | `N/<portal_id>/` | Victron topic prefix. **Replace with your real portal id.** |
 | `HTTP_BIND` | `127.0.0.1:8080` | App bind. Docker compose overrides to `0.0.0.0:8080` inside the container; host publish is `127.0.0.1:9150:8080` |
+| `HTTPS_BIND` | disabled | Optional HTTPS socket, e.g. `0.0.0.0:8443`; requires both TLS files |
+| `GATEWAY_TLS_CERT_FILE` | unset | PEM server certificate chain for HTTPS |
+| `GATEWAY_TLS_KEY_FILE` | unset | PEM private key for HTTPS; mount read-only |
 | `GATEWAY_API_TOKEN` | — | Bearer token (required; set `GATEWAY_ALLOW_INSECURE=1` for local tests) |
 | `GATEWAY_ALLOW_INSECURE` | `0` | Set `1` to skip token check (local LAN only) |
 | `GATEWAY_CORS_ORIGINS` | (none) | Comma-separated allowed origins; empty = same-origin only |
@@ -181,8 +229,11 @@ cp .env.example .env   # gitignored secrets — fill real MQTT / portal / token
 IMAGE_TAG=0.2.4 ./deploy-from-release
 ```
 
-CI publishes **public** `linux/amd64` images to `ghcr.io/victron-venus/inverter-gateway`
-on `v*` tags (`.github/workflows/docker.yml`). No token needed to pull. Shared helpers
+The [release pipeline](.github/workflows/release-pipeline.yml) builds a
+`linux/amd64` OCI archive. Publishing the verified stable archive to
+`ghcr.io/victron-venus/inverter-gateway` is a separate explicit step; see
+[stable promotion](docs/release-workflow.md#stable-promotion). Confirm the chosen
+image tag exists before using `deploy-from-release`. Shared deployment helpers
 live in `deploy-common.sh`.
 
 ## Deploy on Synology (LAN) via Cloudflare Tunnel
@@ -206,10 +257,10 @@ port-publishing works. Set `HTTP_BIND=0.0.0.0:8080` in the compose service
 environment (override), while the host-side port mapping stays loopback-only:
 `127.0.0.1:9150:8080`. Never bind `0.0.0.0` on the host.
 
-The repository contains no real hostname, tunnel id, or credential. The
-deployment configuration lives in
-`~/victron/terraform-github-victron/local.secrets.tfvars` (out of scope for
-this repo).
+Keep deployment hostnames, tunnel IDs and credentials in your private deployment
+configuration. The [Cloudflare Access module](https://github.com/victron-venus/terraform-cloudflare-inverter-gateway)
+provides configuration and import examples; the gateway reads its runtime settings
+from the local, gitignored `.env` file.
 
 ## Whitelisted commands (v1)
 
@@ -217,6 +268,10 @@ this repo).
 |---|---|---|---|
 | `silence_alarm` | `W/<portal_id>/vebus/0/Alarm` | `{"SilenceAlarm":"1"}` | Acknowledge active alarm |
 | `acknowledge_all_notifications` | `W/<portal_id>/platform/0/Notifications/AcknowledgeAll` | `{"value":1}` | Dismiss Venus GUIv2 banners (per-slot ack is often ignored) |
+| `water_mode` | `W/<portal_id>/pump/<instance>/Mode` | `{"value":0|1|2}` | Validated native pump/valve override; requires observed device state and write credentials |
+| `setpoint_override` | `<INVERTER_TOPIC_PREFIX>/cmd/setpoint_override` | `{"value":<int32 or null>,"request_id":"<identifier>"}` | Explicit daemon override; requires current controller and dedicated acknowledgement status |
+| `set_ess_mode` | `<INVERTER_TOPIC_PREFIX>/cmd/set_ess_mode` | `{"mode":"<allowed mode>","request_id":"<identifier>"}` | Explicit ESS/power selection; requires fresh controller capability and observed confirmation |
+| `electricity_tariff` | `<INVERTER_TOPIC_PREFIX>/cmd/electricity_tariff` | `{"request_id":"<identifier>","revision":"<current SHA-256>","plan":<object or null>}` | Controller-owned tariff edit; requires fresh writable status and subsequent matching acknowledgement |
 
 Snapshot also includes `platform` leaves (`<inst>/Notifications/<slot>/{Description,DeviceName,Service,DateTime,Type,Active,Acknowledged,Silenced}`) plus `Alarms/*` under `vebus`/`battery` so remote dashboards can render the same banners as LAN MQTT without a Cerbo client.
 
@@ -224,8 +279,10 @@ MQTT subscriptions use `N/<portal_id>/` (read). Command publications use
 `W/<portal_id>/` (write). Both are derived from `VICTRON_PORTAL_ID` or
 `VICTRON_TOPIC_PREFIX`.
 
-Adding a command: edit `src/whitelist.rs::builtin_whitelist`. Anything not
-in that table returns 404.
+Controller and water commands use dedicated validation in `src/whitelist.rs`;
+see [dashboard telemetry and commands](docs/dashboard-control-telemetry.md) for
+their request schemas, capability discovery and reconnect behavior. Commands
+outside this whitelist return 404.
 
 
 ## Performance notes
@@ -259,6 +316,38 @@ cargo test
 
 CI runs the same three commands on every PR.
 
+After the container smoke test, CI retains its exact Docker image for three days
+as an `inverter-gateway-ci-<run>-<attempt>-<architecture>` artifact. The archive
+includes SHA-256 checksums and provenance (run, PR head, checked-out commit/tree,
+image ID, OS and architecture). For a manual canary, select a successful run for
+the reviewed head, verify both checksums and provenance before `docker load`,
+and compare the loaded image ID. PR checkouts may be merge commits: compare their
+tree to the intended source or review that merge. These artifacts do not deploy
+automatically and are not release images.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Related Projects
+
+- [inverter-desktop](https://github.com/victron-venus/inverter-desktop) — native remote client for the authenticated snapshot/SSE API.
+- [inverter-dashboard-go](https://github.com/victron-venus/inverter-dashboard-go) — web dashboard with a gateway-backed deployment mode.
+- [inverter-web-vitrine](https://github.com/victron-venus/inverter-web-vitrine) — read-only public status page using a server-side authenticated proxy.
+- [terraform-cloudflare-inverter-gateway](https://github.com/victron-venus/terraform-cloudflare-inverter-gateway) — reusable Cloudflare Access policies and service-token configuration.
+- [amazon-echo-home-voice](https://github.com/4alvit/amazon-echo-home-voice) — Alexa adapter for the read-only energy reports.
+- [google-home-voice-stats](https://github.com/4alvit/google-home-voice-stats) — voice and display integration that consumes the energy API.
+
+Browse the [public project catalog](https://victron-venus.github.io/#projects)
+for other Venus OS packages and companion tools. Each project documents its own
+installation, compatibility and release requirements.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reports, development checks and pull requests,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting and deployment trust boundaries,
+and the [OpenSSF evidence index](docs/openssf-evidence.md) for assessment references and remaining verification.
+
+### TLS certificate strength
+
+MQTT TLS and native HTTPS require RSA certificates of at least 2048 actual bits, P-256/P-384/P-521, or Ed25519, in addition to normal rustls validation. Replace weaker certificates before updating. Explicit weak MQTT roots or HTTPS chains stop startup; weak system roots are not trusted. See [the TLS boundary and tests](docs/project-assurance.md#exact-tls-key-strength-boundary).
