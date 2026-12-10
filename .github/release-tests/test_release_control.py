@@ -883,8 +883,18 @@ class ReleaseControlTests(unittest.TestCase):
                 self.gh.artifacts = artifacts
                 self.reject_promotion()
 
-    def test_reviewers_are_required(self):
-        """Reviewers are required."""
+    def test_release_environment_is_required(self):
+        """A publication still has to run inside the repository's environment."""
+        for environment in (
+            {"name": "production"},
+            {"name": "", "protection_rules": []},
+        ):
+            with self.subTest(environment=environment):
+                self.gh.environment = environment
+                self.reject_promotion()
+
+    def test_environment_without_reviewers_publishes_unattended(self):
+        """An environment without reviewers must not block an unattended stable."""
         for environment in (
             {"name": "release", "protection_rules": []},
             {
@@ -897,8 +907,14 @@ class ReleaseControlTests(unittest.TestCase):
             },
         ):
             with self.subTest(environment=environment):
+                self.setUp()
                 self.gh.environment = environment
-                self.reject_promotion()
+                result = rc.promote(self.args)
+                self.assertEqual(result["tag"], "v1.2.3")
+                self.assertIn(
+                    ("git/refs", "POST", {"ref": "refs/tags/v1.2.3", "sha": SHA}),
+                    self.gh.writes,
+                )
 
     def test_manual_stable_context_required(self):
         """Manual stable context required."""
