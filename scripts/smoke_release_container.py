@@ -395,9 +395,9 @@ def bounded_command(argv, timeout=20, limit=1024**2):
         p.stdout.close()
 
 
-def validate_runtime_image(image, oci):
+def validate_runtime_image(image, oci, image_id):
     need(
-        image.get("Id") == oci["config_digest"]
+        image.get("Id") == image_id
         and image.get("Os") == "linux"
         and image.get("Architecture") == "amd64",
         "Imported image identity/platform mismatch",
@@ -609,6 +609,16 @@ def image_ids(cli, tag=None):
     return set(ids)
 
 
+def manifest_style_ids(cli):
+    """Report whether the daemon stores images as manifests (containerd) so IDs
+    are manifest digests rather than the config digest a classic store reports."""
+    status = bounded_command(
+        cli + ["info", "--format", "{{json .DriverStatus}}"]
+    ).decode("utf-8")
+    need(status.strip() != "", "Empty Docker driver status")
+    return "io.containerd.snapshotter" in status
+
+
 def cleanup_image(cli, tag, image_id, preexisting, imported):
     if preexisting:
         need(image_id in image_ids(cli), "Pre-existing image disappeared")
@@ -653,7 +663,10 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
     tag = "inverter-gateway-release-smoke:" + suffix
     name = "inverter-gateway-release-smoke-" + suffix
     image_id = oci["config_digest"]
-    preexisting = image_id in image_ids(cli)
+    manifest_ids = manifest_style_ids(cli)
+    # A containerd-backed store never exposes the config digest as an image ID,
+    # so a temporary tag is the only handle to the image imported from this tar.
+    preexisting = not manifest_ids and image_id in image_ids(cli)
     need(not image_ids(cli, tag), "Temporary image tag already exists")
     intent = {
         "schema": 1,
@@ -694,15 +707,18 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
                     cli + ["image", "load", "--input", str(wrapped)], timeout=120
                 )
                 imported = True
-                need(
-                    image_ids(cli, tag) == {image_id}, "Imported temporary tag mismatch"
-                )
+                loaded = image_ids(cli, tag)
+                if manifest_ids:
+                    need(len(loaded) == 1, "Imported temporary tag mismatch")
+                    image_id = loaded.pop()
+                else:
+                    need(loaded == {image_id}, "Imported temporary tag mismatch")
         image = object_json(
             bounded_command(
                 cli + ["image", "inspect", image_id, "--format", INSPECT_FORMAT]
             )
         )
-        validate_runtime_image(image, oci)
+        validate_runtime_image(image, oci, image_id)
         phase = "create"
         value = (
             bounded_command(
@@ -751,6 +767,7 @@ def runtime(archive_path, oci, plan, identity, output, diagnostics, cli):
                 )
             ),
             oci,
+            image_id,
         )
         need(
             file_identity(archive_path) == {k: oci[k] for k in ("size", "sha256")},
