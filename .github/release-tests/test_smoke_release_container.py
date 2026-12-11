@@ -256,6 +256,7 @@ class SmokeTests(unittest.TestCase):
         self,
         *,
         preexisting=False,
+        manifest_ids=False,
         state_edit=None,
         identity_edit=None,
         image_edit=None,
@@ -267,7 +268,9 @@ class SmokeTests(unittest.TestCase):
         wrong_tag=False,
     ):
         image = {
-            "Id": self.report["config_digest"],
+            "Id": self.report["manifest_digest"]
+            if manifest_ids
+            else self.report["config_digest"],
             "Os": "linux",
             "Architecture": "amd64",
             "RootFS": {"Type": "layers", "Layers": self.report["rootfs_diff_ids"]},
@@ -283,6 +286,14 @@ class SmokeTests(unittest.TestCase):
             nonlocal exists, loaded, name, tag
             calls.append(command)
             c = command[3:]
+            if c[0] == "info":
+                self.assertEqual(c[-1], "{{json .DriverStatus}}")
+                driver = (
+                    "io.containerd.snapshotter.v1"
+                    if manifest_ids
+                    else "overlay2"
+                )
+                return g.canonical([["driver-type", driver]])
             if c[:2] == ["image", "ls"]:
                 if "--filter" in c:
                     return (
@@ -310,7 +321,7 @@ class SmokeTests(unittest.TestCase):
                 name = c[c.index("--name") + 1]
                 self.assertEqual(name, intent["name"])
                 self.assertNotIn("--entrypoint", c)
-                self.assertEqual(c[-2:], [self.report["config_digest"], "--version"])
+                self.assertEqual(c[-2:], [image["Id"], "--version"])
                 for required in [
                     "--network=none",
                     "--read-only",
@@ -334,7 +345,7 @@ class SmokeTests(unittest.TestCase):
                 item = {
                     "Id": "c" * 64,
                     "Name": "/" + name,
-                    "Image": self.report["config_digest"],
+                    "Image": image["Id"],
                     "Config": {
                         "Labels": {
                             "org.victron.release-probe": g.version_plan.plan_digest(
@@ -388,6 +399,13 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(value["image_cleanup"]["status"], "removed_owned_tag")
         self.assertTrue(self.output.exists())
         self.assertTrue(any(c[3:5] == ["image", "load"] for c in calls))
+
+    def test_containerd_store_tracks_the_imported_manifest_id(self):
+        value, calls = self.fake_runtime(manifest_ids=True)
+        self.assertEqual(value["status"], "PASSED")
+        self.assertEqual(value["image_cleanup"]["status"], "removed_owned_tag")
+        self.assertTrue(any(c[3:5] == ["image", "load"] for c in calls))
+        self.assertFalse(any(c[3:5] == ["image", "tag"] for c in calls))
 
     def test_preexisting_image_is_never_loaded_tagged_or_removed(self):
         value, calls = self.fake_runtime(preexisting=True)
