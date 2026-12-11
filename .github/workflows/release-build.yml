@@ -46,7 +46,7 @@ jobs:
         run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
       - name: Verify committed release version
         run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: bash scripts/release-build.sh "$RELEASE_VERSION" "$RELEASE_CHANNEL"
       - name: Verify and stage versioned release assets
         shell: bash
