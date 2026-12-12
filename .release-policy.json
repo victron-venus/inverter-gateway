@@ -71,7 +71,7 @@
         "field": "version"
       }
     ],
-    "toolkit_revision": "2b680c5f7d42780049ee38af90c0e955b6fe0f45",
+    "toolkit_revision": "11c05223873311e92eb28c458052b9e0aeb7289f",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-server.json"
