@@ -81,7 +81,7 @@
   "release_notes": "CHANGELOG.md",
   "toolkit_revision": "edba69c6d76e8b5b6fd74f495d30651faf58e83a",
   "fuzzing": {
-    "toolkit_ref": "edba69c6d76e8b5b6fd74f495d30651faf58e83a"
+    "toolkit_ref": "680026efc3cdc7368c03892479f60c3afdca9ac8"
   },
   "change_scope": {
     "documentation_paths": [
