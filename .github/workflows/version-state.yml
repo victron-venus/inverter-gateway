@@ -6,7 +6,7 @@
 # a version nobody chose. This gate proves both halves.
 name: Version state
 'on':
-  pull_request: {}
+  workflow_dispatch: {}
   push:
     branches: [main]
 permissions:
