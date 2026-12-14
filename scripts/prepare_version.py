@@ -300,21 +300,21 @@ def prepare(
     target = choose_version(current, tags, requested, bump, occupied=occupied)
     editable = source_policy(policy)
     plan = version_plan.create_plan(target, "stable", None, head, editable)
+    authored = version_plan.version_state_file(policy)
+    declared = sorted(
+        {str(item["path"]) for item in editable["versioning"]["files"]}
+    )
     if dry_run:
         return {
             "version": target,
             "source_sha": head,
-            "files": sorted(
-                {
-                    cast(str, item["path"])
-                    for item in cast(
-                        list[dict[str, object]],
-                        cast(dict[str, object], editable["versioning"])["files"],
-                    )
-                }
-            ),
+            "files": [authored] if authored is not None else declared,
             "dry_run": True,
         }
+    if not pull_request and authored is not None:
+        changed_files = version_plan.write_base_version(root, editable, target)
+        version_plan.check_base_versions(root, editable, target)
+        return {"version": target, "files": changed_files}
     if not pull_request:
         changed_files = version_plan.sync_versions(root, editable, plan)
         version_plan.check_base_versions(root, editable, target)
@@ -333,9 +333,12 @@ def prepare(
             capture=False,
         )
         try:
-            version_plan.sync_versions(checkout, editable, plan)
+            if authored is not None:
+                version_plan.write_base_version(checkout, editable, target)
+            else:
+                version_plan.sync_versions(checkout, editable, plan)
             version_plan.check_base_versions(checkout, editable, target)
-            names = {
+            names = {authored} if authored is not None else {
                 cast(str, item["path"])
                 for item in cast(
                     list[dict[str, object]],

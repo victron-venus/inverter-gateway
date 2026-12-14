@@ -503,6 +503,22 @@ def registry_credentials(images):
         yield {"DOCKER_CONFIG": temporary}
 
 
+def require_publishable(version):
+    """Refuse a placeholder or local version before the first registry call.
+
+    A tree-level placeholder such as ``0.0.0+state`` is a PEP 440 local version.
+    PyPI must not accept local version identifiers, and a registry that does not
+    enforce that rule must not be trusted to reject it either, so publication
+    fails closed on the version rather than on the registry's charity.
+    """
+    text = str(version)
+    require(
+        "+" not in text and text.strip() == text,
+        f"Version carries a local label and cannot be published: {text}",
+    )
+    require(text != "", "Version is empty")
+
+
 def require_unpublished_version(image, version, environment=None):
     """Fail closed unless registry inventory proves the version is unpublished."""
     # The caller validates the registry destination; skopeo receives one transport argument.
@@ -549,6 +565,7 @@ def container_commands(policy, manifest, directory, latest, environment=None):
     mapping = verified_publication_config(policy, manifest, "container_assets")
     require(mapping, "No container archive mapping in .release-policy.json")
     commands = []
+    require_publishable(manifest["version"])
     for name, image in mapping.items():
         require(
             (directory / name).is_file() and Path(name).name == name,
@@ -573,6 +590,7 @@ def container_commands(policy, manifest, directory, latest, environment=None):
 
 def pypi_commands(policy, manifest, directory):
     """Check and upload only distributions named by the original source policy."""
+    require_publishable(manifest["version"])
     patterns = verified_publication_config(policy, manifest, "pypi_assets")
     files = sorted(
         {

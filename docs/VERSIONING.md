@@ -326,3 +326,38 @@ Update producers and collectors together with the release installer. Projects
 using shared RC fuzzing must also pin a toolkit revision whose fuzz workflow emits
 the attempt-scoped artifact name. Updating only the publisher is deliberately
 insufficient. Previously published releases keep their original immutable evidence.
+
+## One authored number
+
+A consumer may declare `versioning.version_state`, which makes the tree carry one
+authored release number in a single file and nothing publishable anywhere else:
+
+```json
+"versioning": {
+  "version_state": {"file": "VERSION"},
+  "files": [
+    {"path": "pyproject.toml", "format": "toml", "field": "project.version", "value": "package"},
+    {"path": "uv.lock", "format": "uv-lock", "package": "example", "value": "package"}
+  ]
+}
+```
+
+Every declared file then carries a placeholder instead of a release: a PEP 440
+local version (`0.0.0+state`) for Python inputs, a semver prerelease
+(`0.0.0-state`) for npm and Cargo manifests, and a zero base (`0.0.0`) for Apple
+metadata that accepts only numeric components. A local version is not publishable:
+PyPI must not accept local version identifiers.
+
+`VERSION` is the only file a bump touches:
+
+```bash
+python3 scripts/release.py prepare-version --bump minor --pr
+```
+
+The preparation PR holds one changed line. `version_plan.py sync` still writes the
+frozen plan's identity over the placeholders immediately before compilation, and
+`check-base` now proves the tree carries the authored number plus placeholders
+rather than a release. Publication refuses a version that carries a local label,
+so the placeholder cannot reach a registry even one that would accept it. The
+`release-version-state` branch keeps the plan ledger (channel, sequence, source
+SHA, build counter); it is not a second source of the base number.
