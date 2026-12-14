@@ -171,17 +171,3 @@ the runbook. The README links here rather than duplicating the release procedure
 ## Release-candidate fuzzing
 
 Every RC must pass bounded, network-isolated fuzz campaigns against the exact candidate source. The release inventory includes the report and its version-plan receipt. PRs, betas, nightlies and stable builds do not run these campaigns; stable qualification verifies the accepted RC evidence. See [the shared fuzzing contract](docs/rc-fuzzing.md) and this project's `.github/fuzz.json` for targets and budgets.
-
-## One authored number
-
-`VERSION` is the only authored release number. `Cargo.toml` and both lockfiles
-carry the placeholder `0.0.0-state`, so a checkout cannot build or tag a number
-nobody chose, and the container label is stamped from the same number when the
-image is assembled:
-
-```bash
-python3 scripts/version_state.py bump 0.5.0
-python3 scripts/version_state.py check
-python3 scripts/version_state.py stamp "$(cat VERSION)"
-python3 scripts/version_state.py guard candidate.oci.tar --expect "$(cat VERSION)"
-```
