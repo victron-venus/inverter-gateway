@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import cast
 
 if __package__:
-    from . import version_plan
+    from . import version_plan, version_state
 else:
     import version_plan
+    import version_state
 
 
 def run(root: Path, *args: str, capture: bool = True) -> str:
@@ -296,11 +297,15 @@ def prepare(
     version_plan.validate_policy(policy)
     repo, branch, head = _validate_preparation_checkout(root, policy)
     tags, occupied = advertised_tags(root)
-    current = version_plan.read_base_version(root, policy)
+    current = (
+        version_state.read_authored(root, policy)
+        if version_state.state_file(policy) is not None
+        else version_plan.read_base_version(root, policy)
+    )
     target = choose_version(current, tags, requested, bump, occupied=occupied)
     editable = source_policy(policy)
     plan = version_plan.create_plan(target, "stable", None, head, editable)
-    authored = version_plan.version_state_file(policy)
+    authored = version_state.state_file(policy)
     declared = sorted(
         {str(item["path"]) for item in editable["versioning"]["files"]}
     )
@@ -312,8 +317,8 @@ def prepare(
             "dry_run": True,
         }
     if not pull_request and authored is not None:
-        changed_files = version_plan.write_base_version(root, editable, target)
-        version_plan.check_base_versions(root, editable, target)
+        changed_files = version_state.bump(root, editable, target)
+        version_state.check(root, editable)
         return {"version": target, "files": changed_files}
     if not pull_request:
         changed_files = version_plan.sync_versions(root, editable, plan)
@@ -334,10 +339,13 @@ def prepare(
         )
         try:
             if authored is not None:
-                version_plan.write_base_version(checkout, editable, target)
+                version_state.bump(checkout, editable, target)
             else:
                 version_plan.sync_versions(checkout, editable, plan)
-            version_plan.check_base_versions(checkout, editable, target)
+            if authored is not None:
+                version_state.check(checkout, editable)
+            else:
+                version_plan.check_base_versions(checkout, editable, target)
             names = {authored} if authored is not None else {
                 cast(str, item["path"])
                 for item in cast(

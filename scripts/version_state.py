@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
+"""One authored release number, placeholders everywhere else.
+
+A repository that declares top-level `version_state` keeps its release number in
+one file. Every declared version input carries a placeholder its own ecosystem
+cannot publish: a PEP 440 local version for Python inputs, a semver prerelease for
+npm and Cargo manifests, and a zero base for Apple metadata. `stamp` writes the
+frozen plan identity over those placeholders immediately before compilation, and
+the release build therefore packages the planned version, never the placeholder.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import version_plan
+
+STATE = "version_state"
+VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z", re.ASCII)
+PLACEHOLDER = re.compile(r"(?:\+state\Z|\.dev\d*\Z|-state(?:\.\d+)?\Z|\+local\Z)", re.ASCII)
+RELEASE = re.compile(
+    r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?:0|[1-9]\d*)?)?"
+    r"(?:[-_.]?(?:post|rev|r)[-_.]?(?:0|[1-9]\d*)?)?"
+    r"(?:[-_.]?dev[-_.]?(?:0|[1-9]\d*)?)?\Z",
+    re.ASCII | re.IGNORECASE,
+)
+OCI_LABEL = "org.opencontainers.image.version"
+EVIDENCE = ".release-inputs.json"
+
+
+class VersionStateError(ValueError):
+    """Raised for every refused state, with an operator-readable reason."""
+
+
+def require(condition, message):
+    if not condition:
+        raise VersionStateError(message)
+
+
+def state_file(policy):
+    """Return the authored version file when the policy declares single-source state."""
+    require(isinstance(policy, dict), "Policy must be an object")
+    state = policy.get(STATE)
+    if state is None:
+        return None
+    require(isinstance(state, dict) and set(state) == {"file"},
+            "version_state accepts only a file")
+    name = state["file"]
+    require(isinstance(name, str) and 0 < len(name) <= 200,
+            "version_state file must be a bounded relative path")
+    try:
+        version_plan._relative(name)
+    except version_plan.VersionError as error:
+        raise VersionStateError(str(error)) from error
+    return name
+
+
+def placeholder(declaration):
+    """Return the value an untouched checkout carries instead of a release number."""
+    if declaration.get("format") == "pbxproj" or declaration.get("value") in {"build", "apple-build"}:
+        return "0.0.0"
+    if declaration.get("format") in {"json", "npm-lock", "cargo-lock"}:
+        return "0.0.0-state"
+    if str(declaration.get("path", "")).rsplit("/", 1)[-1] in {"Cargo.toml"}:
+        return "0.0.0-state"
+    return "0.0.0+state"
+
+
+def read_authored(root, policy):
+    """Read and validate the one authored release number."""
+    name = state_file(policy)
+    require(name is not None, "No version_state file is declared")
+    raw = version_plan._path(Path(root), name).read_bytes()
+    match = re.fullmatch(r"(\s*)(\S+)(\s*)", raw.decode())
+    require(match is not None, "Authored version file must hold one value")
+    require(VERSION.fullmatch(match.group(2)) is not None,
+            "Authored version file must hold strict X.Y.Z")
+    return match.group(2)
+
+
+def check(root, policy):
+    """Prove the tree carries one authored number and only placeholders."""
+    root = Path(root).resolve(strict=True)
+    base = read_authored(root, policy)
+    evidence = []
+    for declaration in version_plan.validate_policy(policy)["files"]:
+        if declaration.get("value", "package") in {"build", "apple-build"}:
+            continue
+        name = declaration["path"]
+        expected = placeholder(declaration)
+        _, old = version_plan._edit(version_plan._path(root, name).read_bytes(), declaration, expected)
+        require(len(old) >= 1 and all(value == expected for value in old),
+                f"Committed version input must carry the placeholder {expected}: {name}")
+        evidence.append({"path": name, "placeholder": expected})
+    return [{"authored": state_file(policy), "base_version": base, "placeholders": evidence}]
+
+
+def bump(root, policy, version):
+    """Change the single authored number, leaving every placeholder in place."""
+    require(VERSION.fullmatch(version) is not None, "Bumped version must be strict X.Y.Z")
+    name = state_file(policy)
+    require(name is not None, "A single-file bump requires version_state")
+    path = version_plan._path(Path(root), name)
+    raw = path.read_bytes()
+    match = re.fullmatch(r"(\s*)(\S+)(\s*)", raw.decode())
+    require(match is not None, "Authored version file must hold one value")
+    updated = (match.group(1) + version + match.group(3)).encode()
+    if updated != raw:
+        temporary = path.with_name(".version-state-" + path.name)
+        try:
+            temporary.write_bytes(updated)
+            require(path.read_bytes() == raw, "Authored version changed during write")
+            version_plan.os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return [
+        {
+            "path": name,
+            "previous": match.group(2),
+            "value": version,
+            "changed": updated != raw,
+        }
+    ]
+
+
+def stamp(root, policy, plan_path):
+    """Write the frozen plan identity over every placeholder and its evidence."""
+    root = Path(root).resolve(strict=True)
+    plan = json.loads(version_plan._path(root, Path(plan_path).as_posix()).read_bytes())
+    version_plan.validate_plan(plan, policy)
+    require(read_authored(root, policy) == plan["base_version"],
+            "The authored version and the plan base disagree")
+    evidence = version_plan.sync_versions(root, policy, plan)
+    version_plan._write_input_evidence(root, Path(EVIDENCE), policy, plan, evidence)
+    return {"version": plan["version"], "inputs": [item["path"] for item in evidence]}
+
+
+def _metadata_version(path):
+    with zipfile.ZipFile(path) as archive:
+        names = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+        require(len(names) == 1, f"{path.name} must contain exactly one METADATA")
+        text = archive.read(names[0]).decode()
+    match = re.search(r"^Version: (.+)$", text, re.M)
+    require(match is not None, f"{path.name} has no Version field")
+    return match.group(1).strip()
+
+
+def _sdist_version(path):
+    with tarfile.open(path) as archive:
+        member = next(m for m in archive.getmembers() if m.name.endswith("PKG-INFO"))
+        text = archive.extractfile(member).read().decode()
+    match = re.search(r"^Version: (.+)$", text, re.M)
+    require(match is not None, f"{path.name} has no Version field")
+    return match.group(1).strip()
+
+
+def _npm_version(path):
+    with tarfile.open(path) as archive:
+        member = next(m for m in archive.getmembers() if m.name.endswith("package/package.json"))
+        return str(json.loads(archive.extractfile(member).read()).get("version"))
+
+
+def _oci_label(path):
+    with tarfile.open(path) as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or member.size > 8_000_000:
+                continue
+            if not member.name.endswith((".json", ".jsonl")) and "blobs/" not in member.name:
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            try:
+                document = json.loads(handle.read())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            labels = (document.get("config") or {}).get("Labels") if isinstance(document, dict) else None
+            if isinstance(labels, dict) and OCI_LABEL in labels:
+                return str(labels[OCI_LABEL])
+    raise VersionStateError(f"{path.name}: no {OCI_LABEL} label found")
+
+
+def artifact_version(path):
+    """Read the version an artifact carries, by format."""
+    if path.suffix == ".whl":
+        return _metadata_version(path)
+    if path.name.endswith((".tar.gz", ".tgz")):
+        try:
+            return _npm_version(path)
+        except (StopIteration, KeyError, json.JSONDecodeError):
+            return _sdist_version(path)
+    if path.name.endswith((".tar", ".oci.tar")):
+        return _oci_label(path)
+    raise VersionStateError(f"Unsupported artifact: {path.name}")
+
+
+def guard(artifacts, expected):
+    """Fail closed on any artifact that carries a placeholder instead of a release."""
+    checked = []
+    for path in artifacts:
+        path = Path(path)
+        require(path.is_file(), f"Missing artifact: {path}")
+        version = artifact_version(path)
+        require(PLACEHOLDER.search(version) is None and "+" not in version,
+                f"{path.name} carries the tree placeholder {version!r}; stamp from the "
+                "authored version before publishing")
+        require(RELEASE.fullmatch(version) is not None,
+                f"{path.name}: not a release version: {version}")
+        if expected is not None:
+            require(version == expected, f"{path.name}: {version} != expected {expected}")
+        checked.append({"artifact": path.name, "version": version})
+    require(checked, "No artifacts named")
+    return checked
+
+
+def main(argv=None):
+    """Run one single-source version command."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("check", "bump", "stamp", "guard"):
+        command = commands.add_parser(name)
+        command.add_argument("--root", type=Path, default=Path.cwd())
+        command.add_argument("--policy", type=Path, default=Path(".release-policy.json"))
+    commands.choices["bump"].add_argument("version")
+    commands.choices["stamp"].add_argument("--plan", type=Path, default=Path(".release-plan.json"))
+    commands.choices["guard"].add_argument("artifacts", nargs="+", type=Path)
+    commands.choices["guard"].add_argument("--expect")
+    options = parser.parse_args(argv)
+    try:
+        root = options.root.resolve(strict=True)
+        policy = json.loads(
+            version_plan._path(root, Path(options.policy).as_posix()).read_bytes()
+        )
+        if options.command == "check":
+            result = check(root, policy)
+        elif options.command == "bump":
+            result = bump(root, policy, options.version)
+        elif options.command == "stamp":
+            result = stamp(root, policy, options.plan)
+        else:
+            result = guard(options.artifacts, options.expect)
+        print(json.dumps(result, indent=2))
+        return 0
+    except (VersionStateError, version_plan.VersionError, OSError, json.JSONDecodeError, KeyError) as error:
+        print(f"version-state: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

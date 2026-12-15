@@ -231,45 +231,6 @@ def required_build_receipts(config: dict[str, object]) -> set[str] | None:
     return set(names)
 
 
-def version_state_file(policy: object) -> str | None:
-    """Return the authored version file when the policy declares single-source state."""
-    config = policy.get("versioning") if isinstance(policy, dict) else None
-    require(isinstance(config, dict), "Policy requires versioning")
-    state = config.get("version_state")
-    if state is None:
-        return None
-    require(
-        isinstance(state, dict) and set(state) == {"file"},
-        "version_state accepts only a file",
-    )
-    name = state["file"]
-    require(
-        isinstance(name, str) and 0 < len(name) <= 200,
-        "version_state file must be a bounded relative path",
-    )
-    _relative(name)
-    return name
-
-
-def placeholder(declaration: dict[str, object]) -> str:
-    """Return the value an untouched checkout carries instead of a release number.
-
-    Each form is one its own ecosystem cannot publish as a release: a PEP 440
-    local version for Python, a semver prerelease for npm and Cargo, and a zero
-    base for Apple metadata that only accepts numeric components.
-    """
-    if declaration.get("format") == "pbxproj" or declaration.get("value") in {
-        "build",
-        "apple-build",
-    }:
-        return "0.0.0"
-    if declaration.get("format") in {"json", "npm-lock", "cargo-lock"}:
-        return "0.0.0-state"
-    if str(declaration.get("path", "")).rsplit("/", 1)[-1] in {"Cargo.toml"}:
-        return "0.0.0-state"
-    return "0.0.0+state"
-
-
 def validate_policy(policy: object) -> dict[str, object]:
     """Validate only this extension; the release engine owns the outer policy."""
     require(isinstance(policy, dict), "Policy must be an object")
@@ -283,7 +244,6 @@ def validate_policy(policy: object) -> dict[str, object]:
         "required_build_receipts",
         "build_number_floor",
         "toolkit_revision",
-        "version_state",
     }
     require(
         not (set(config) - allowed),
@@ -307,7 +267,6 @@ def validate_policy(policy: object) -> dict[str, object]:
         isinstance(config.get("files"), list) and config["files"],
         "Policy requires explicit version files",
     )
-    version_state_file(policy)
     required_build_receipts(config)
     selectors = set()
     for item in config["files"]:
@@ -1180,16 +1139,6 @@ def _apply_version_edits(root, originals, edited, paths, drift):
 def read_base_version(root: str | Path, policy: dict[str, object]) -> str:
     """Read the declared source without asking Git or a moving remote tag."""
     config = validate_policy(policy)
-    state = version_state_file(policy)
-    if state is not None:
-        raw = _path(root, state).read_bytes()
-        match = re.fullmatch(r"(\s*)(\S+)(\s*)", raw.decode())
-        require(match is not None, "Authored version file must hold one value")
-        require(
-            BASE.fullmatch(match.group(2)) is not None,
-            "Authored version file must hold strict X.Y.Z",
-        )
-        return match.group(2)
     name = policy.get("version_file")
     require(isinstance(name, str), "Committed version checks require version_file")
     candidates = [
@@ -1234,69 +1183,8 @@ def check_base_versions(
     require(
         filtered["versioning"]["files"], "No committed base version fields are declared"
     )
-    state = version_state_file(policy)
-    if state is not None:
-        return check_placeholders(root, filtered, base)
     plan = create_plan(base, "stable", None, "0" * 40, filtered)
     return sync_versions(root, filtered, plan, check=True)
-
-
-def check_placeholders(
-    root: str | Path, policy: dict[str, object], base: str | None = None
-) -> list[dict[str, object]]:
-    """Prove the tree carries one authored release number and only placeholders."""
-    validate_policy(policy)
-    authored = version_state_file(policy)
-    require(authored is not None, "Placeholder checks require version_state")
-    base = base or read_base_version(root, policy)
-    require(BASE.fullmatch(base) is not None, "Authored base version must be X.Y.Z")
-    evidence = []
-    for item in policy["versioning"]["files"]:
-        if item.get("value", "package") in {"build", "apple-build"}:
-            continue
-        name = item["path"]
-        expected = placeholder(item)
-        _, old = _edit(_path(root, name).read_bytes(), item, expected)
-        require(
-            len(old) >= 1 and all(value == expected for value in old),
-            f"Committed version input must carry the placeholder {expected}: {name}",
-        )
-        evidence.append({"path": name, "placeholder": expected})
-    return [{"authored": authored, "base_version": base, "placeholders": evidence}]
-
-
-def write_base_version(
-    root: str | Path, policy: dict[str, object], version: str
-) -> list[dict[str, object]]:
-    """Write the one authored release number, leaving every placeholder in place."""
-    validate_policy(policy)
-    authored = version_state_file(policy)
-    require(authored is not None, "A single-file bump requires version_state")
-    require(BASE.fullmatch(version) is not None, "Bumped version must be strict X.Y.Z")
-    path = _path(root, authored)
-    raw = path.read_bytes()
-    match = re.fullmatch(r"(\s*)(\S+)(\s*)", raw.decode())
-    require(match is not None, "Authored version file must hold one value")
-    updated = (match.group(1) + version + match.group(3)).encode()
-    if updated != raw:
-        temporary = path.with_name(".version-state-" + path.name)
-        try:
-            temporary.write_bytes(updated)
-            require(
-                path.read_bytes() == raw, f"Authored version changed during write: {authored}"
-            )
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return [
-        {
-            "path": authored,
-            "before_sha256": digest(raw),
-            "after_sha256": digest(updated),
-            "changed": updated != raw,
-            "fields": [{"value": version, "previous": match.group(2)}],
-        }
-    ]
 
 
 def verify_checkout(
@@ -1342,13 +1230,9 @@ def verify_checkout(
             ]
         )
         expected = original
-        authored = version_state_file(policy)
         for item in declarations:
             if item.get("value", "package") not in {"build", "apple-build"}:
-                committed = placeholder(item) if authored is not None else projected_value(
-                    base_plan, item
-                )
-                checked, _ = _edit(original, item, committed)
+                checked, _ = _edit(original, item, projected_value(base_plan, item))
                 require(
                     checked == original,
                     f"Committed version input differs from planned base: {name}",

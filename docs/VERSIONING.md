@@ -329,12 +329,13 @@ insufficient. Previously published releases keep their original immutable eviden
 
 ## One authored number
 
-A consumer may declare `versioning.version_state`, which makes the tree carry one
+A consumer may declare a top-level `version_state`, which makes the tree carry one
 authored release number in a single file and nothing publishable anywhere else:
 
 ```json
+"version_state": {"file": "VERSION"},
 "versioning": {
-  "version_state": {"file": "VERSION"},
+  "schema": 1,
   "files": [
     {"path": "pyproject.toml", "format": "toml", "field": "project.version", "value": "package"},
     {"path": "uv.lock", "format": "uv-lock", "package": "example", "value": "package"}
@@ -348,16 +349,20 @@ local version (`0.0.0+state`) for Python inputs, a semver prerelease
 metadata that accepts only numeric components. A local version is not publishable:
 PyPI must not accept local version identifiers.
 
-`VERSION` is the only file a bump touches:
+`VERSION` is the only file a bump touches, and the preparation PR holds one line:
 
 ```bash
 python3 scripts/release.py prepare-version --bump minor --pr
+python3 scripts/version_state.py check
+python3 scripts/version_state.py stamp --plan .release-plan.json
 ```
 
-The preparation PR holds one changed line. `version_plan.py sync` still writes the
-frozen plan's identity over the placeholders immediately before compilation, and
-`check-base` now proves the tree carries the authored number plus placeholders
-rather than a release. Publication refuses a version that carries a local label,
-so the placeholder cannot reach a registry even one that would accept it. The
-`release-version-state` branch keeps the plan ledger (channel, sequence, source
-SHA, build counter); it is not a second source of the base number.
+The release build stamps the frozen plan identity over the placeholders instead of
+running the plan synchronizer, because the committed inputs are placeholders and
+the plan synchronizer verifies committed base fields. The stamped run writes the
+same `.release-inputs.json` evidence the synchronizer wrote, so receipts and
+effective-input digests are unchanged. `version_state.py guard` fails closed on an
+artifact or OCI label that still carries a placeholder, and publication refuses a
+version carrying a local label. The `release-version-state` branch keeps the plan
+ledger (channel, sequence, source SHA, build counter); it is not a second source
+of the base number.
