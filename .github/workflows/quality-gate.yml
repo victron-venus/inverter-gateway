@@ -117,7 +117,7 @@ jobs:
       - run: 'python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-workflow-contracts.txt'
       - run: python3 -m unittest discover -s .github/release-tests -p 'test_*.py' -v
       - name: Check every committed version field
-        run: python3 scripts/version_plan.py check-base
+        run: python3 scripts/version_state.py check
     needs:
       - scope
     if: ${{ needs.scope.outputs.run == 'true' }}

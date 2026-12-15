@@ -111,6 +111,12 @@ def resolve_version(config: dict, requested: str = "") -> str:
         return requested
     if config.get("version"):
         return base_version(config["version"])
+    state = config.get("version_state") or (config.get("versioning") or {}).get("version_state") or {}
+    if state.get("file"):
+        authored = (ROOT / state["file"]).read_text().strip()
+        if not VERSION.fullmatch(authored):
+            raise ValueError(f"Authored version must be X.Y.Z, got {authored!r}")
+        return authored
     if config.get("version_file"):
         return metadata_version(ROOT / config["version_file"])
     if config.get("version_from_tags"):
