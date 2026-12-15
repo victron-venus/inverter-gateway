@@ -107,10 +107,16 @@ def check(root, policy):
     root = Path(root).resolve(strict=True)
     base = read_authored(root, policy)
     evidence = []
+    authored = state_file(policy)
     for declaration in version_plan.validate_policy(policy)["files"]:
         if declaration.get("value", "package") in {"build", "apple-build"}:
             continue
         name = declaration["path"]
+        if name == authored:
+            # A repository whose one version file is also a declared input keeps
+            # the authored number there; only the other inputs carry the placeholder.
+            evidence.append({"path": name, "authored": True})
+            continue
         expected = placeholder(declaration)
         _, old = version_plan._edit(version_plan._path(root, name).read_bytes(), declaration, expected)
         require(len(old) >= 1 and all(value == expected for value in old),

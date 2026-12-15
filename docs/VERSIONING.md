@@ -43,11 +43,13 @@ promotion profile, and allocated native build number. Every platform downloads
 the same immutable Actions plan artifact and runs:
 
 ```bash
-python3 scripts/version_plan.py sync --plan .release-plan.json
+python3 scripts/apply_release_plan.py --plan .release-plan.json
 ```
 
-The synchronizer checks checkout identity and owned source fields, changes only
-declared version inputs, and writes `.release-inputs.json`. Its file hashes and
+The command checks checkout identity and owned source fields, changes only
+declared version inputs, and writes `.release-inputs.json`. A tree that declares
+`version_state` carries placeholders those fields cannot match, so the same
+command stamps the frozen identity over them instead of syncing. Its file hashes and
 effective-input digest distinguish committed source from the build overlay.
 `main` and the source tag retain the base version: reproducing a candidate also
 requires its saved plan. Automatic per-candidate version commits are not enabled
