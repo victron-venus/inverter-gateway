@@ -245,18 +245,24 @@ def confined_artifact(artifact, root=None):
     """Return the artifact path only when it resolves inside the working tree.
 
     The guard is fed paths from a command line, so a path is untrusted input:
-    a traversal component or a target outside the tree is refused before any
-    archive is opened.
+    the shared reviewed confinement refuses a traversal component and a target
+    outside the tree before any archive is opened.
     """
     base = Path(root or Path.cwd()).resolve()
-    candidate = Path(artifact)
-    require(".." not in candidate.parts,
-            f"Refusing an artifact path with a traversal component: {artifact}")
-    resolved = (candidate if candidate.is_absolute() else base / candidate).resolve()
-    require(resolved.is_relative_to(base),
-            f"Refusing an artifact outside {base}: {artifact}")
-    require(resolved.is_file(), f"Missing artifact: {artifact}")
-    return resolved
+    if __package__:
+        from .release_control import ReleaseError, reviewed_path
+    else:
+        from release_control import ReleaseError, reviewed_path
+    try:
+        return reviewed_path(
+            Path(artifact),
+            "Artifact",
+            must_exist=True,
+            roots=(base,),
+            scope=str(base),
+        )
+    except (ReleaseError, OSError) as error:
+        raise VersionStateError(str(error)) from error
 
 
 def guard(artifacts, expected):
