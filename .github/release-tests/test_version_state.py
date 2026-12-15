@@ -96,6 +96,96 @@ class VersionStateTests(unittest.TestCase):
         self.assertEqual(
             version_state.placeholder({"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj"}), "0.0.0"
         )
+        self.assertEqual(version_state.placeholder({"path": "project.yml", "format": "yaml"}), "0.0.0")
+
+    def test_every_placeholder_is_accepted_by_its_own_editor(self):
+        cases = [
+            ({"path": "package.json", "format": "json", "field": "version"}, b'{"version":"9.9.9"}'),
+            ({"path": "pyproject.toml", "format": "toml", "field": "project.version"}, b'[project]\nversion = "9.9.9"\n'),
+            (
+                {"path": "App/Info.plist", "format": "plist", "field": "CFBundleShortVersionString"},
+                b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                b"<key>CFBundleShortVersionString</key><string>9.9.9</string></dict></plist>\n",
+            ),
+            (
+                {"path": "App/Info.plist", "format": "plist", "field": "CFBundleVersion", "value": "apple-build"},
+                b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                b"<key>CFBundleVersion</key><string>9.9.9</string></dict></plist>\n",
+            ),
+            (
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "A" * 24, "field": "MARKETING_VERSION"},
+                ("\t" + "A" * 24 + " /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n"
+                 "\t\t\tMARKETING_VERSION = 9.9.9;\n\t\t};\n\t};\n").encode(),
+            ),
+            (
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "A" * 24,
+                 "field": "CURRENT_PROJECT_VERSION", "value": "apple-build"},
+                ("\t" + "A" * 24 + " /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n"
+                 "\t\t\tCURRENT_PROJECT_VERSION = 9.9.9;\n\t\t};\n\t};\n").encode(),
+            ),
+            (
+                {"path": "project.yml", "format": "yaml", "field": "settings.base.MARKETING_VERSION"},
+                b'settings:\n  base:\n    MARKETING_VERSION: "9.9.9"\n',
+            ),
+        ]
+        for declaration, raw in cases:
+            with self.subTest(field=declaration.get("field")):
+                expected = version_state.placeholder(declaration)
+                edited, old = version_plan._edit(raw, declaration, expected)  # pylint: disable=protected-access
+                self.assertEqual(old, ["9.9.9"])
+                self.assertIn(expected.encode(), edited)
+
+    def test_an_apple_tree_stamps_the_base_and_the_build_projection(self):
+        root = self.tree()
+        configurations = (
+            "A" * 24 + " /* Debug */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n"
+            '\t\t\tMARKETING_VERSION = 0.0.0;\n\t\t\tCURRENT_PROJECT_VERSION = 1;\n\t\t\tDEVELOPMENT_TEAM = "";\n\t\t};\n\t};\n'
+            + "B" * 24 + " /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n"
+            '\t\t\tMARKETING_VERSION = 0.0.0;\n\t\t\tCURRENT_PROJECT_VERSION = 1;\n\t\t};\n\t};\n'
+        )
+        (root / "App.xcodeproj").mkdir()
+        (root / "App.xcodeproj" / "project.pbxproj").write_text(configurations)
+        (root / "project.yml").write_text('settings:\n  base:\n    MARKETING_VERSION: "0.0.0"\n')
+        (root / "Info.plist").write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+            b"<key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string></dict></plist>\n"
+        )
+        config = policy(
+            files=[
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "A" * 24,
+                 "field": "MARKETING_VERSION", "value": "base"},
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "A" * 24,
+                 "field": "CURRENT_PROJECT_VERSION", "value": "apple-build"},
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "B" * 24,
+                 "field": "MARKETING_VERSION", "value": "base"},
+                {"path": "App.xcodeproj/project.pbxproj", "format": "pbxproj", "package": "B" * 24,
+                 "field": "CURRENT_PROJECT_VERSION", "value": "apple-build"},
+                {"path": "project.yml", "format": "yaml", "field": "settings.base.MARKETING_VERSION", "value": "base"},
+            ]
+        )
+        evidence = version_state.check(root, config)
+        self.assertEqual(
+            evidence[0]["placeholders"],
+            [
+                {"path": "App.xcodeproj/project.pbxproj", "placeholder": "0.0.0"},
+                {"path": "App.xcodeproj/project.pbxproj", "placeholder": "0.0.0"},
+                {"path": "project.yml", "placeholder": "0.0.0"},
+            ],
+        )
+        plan = version_plan.create_plan("1.2.3", "beta", 3, "a" * 40, config, 2005043)
+        (root / ".release-plan.json").write_text(json.dumps(plan))
+        version_state.stamp(root, config, ".release-plan.json")
+        apple = version_plan.projections(plan)["apple-build"]
+        stamped = (root / "App.xcodeproj" / "project.pbxproj").read_text()
+        self.assertEqual(stamped.count("MARKETING_VERSION = 1.2.3;"), 2)
+        self.assertEqual(stamped.count(f"CURRENT_PROJECT_VERSION = {apple};"), 2)
+        self.assertIn('DEVELOPMENT_TEAM = "";', stamped)
+        self.assertEqual(
+            (root / "project.yml").read_text(), 'settings:\n  base:\n    MARKETING_VERSION: "1.2.3"\n'
+        )
+        self.assertIn(
+            "<string>$(MARKETING_VERSION)</string>", (root / "Info.plist").read_text()
+        )
 
     def test_read_base_version_reads_the_authored_file(self):
         self.assertEqual(version_state.read_authored(self.tree(), policy()), "1.2.3")

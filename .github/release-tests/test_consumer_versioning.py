@@ -160,6 +160,18 @@ class ConsumerVersioningTests(unittest.TestCase):
         )
         self.assertFalse((self.root / ".release-plan.json").exists())
 
+    def test_single_source_tree_proves_its_base_by_the_authored_file(self):
+        policy = json.loads((self.root / ".release-policy.json").read_text())
+        policy["version_state"] = {"file": "VERSION"}
+        policy["versioning"]["files"] = [{"path": "VERSION", "format": "text", "value": "package"}]
+        (self.root / ".release-policy.json").write_text(json.dumps(policy))
+        self.assertEqual(
+            release_version_adapter.checked_version(self.root, "1.2.3", "beta"), "1.2.3"
+        )
+        with self.assertRaisesRegex(ValueError, "authored version"):
+            release_version_adapter.checked_version(self.root, "1.2.4", "beta")
+        self.assertFalse((self.root / ".release-plan.json").exists())
+
     def test_base_rejects_non_ascii_digits_and_noncanonical_versions(self):
         for version in ("1٢.2.3", "1.2٢.3", "1.2.3٢", "１.2.3", "01.2.3", "1.2.3\n"):
             with self.subTest(version=version):

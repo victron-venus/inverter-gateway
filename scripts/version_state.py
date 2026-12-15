@@ -74,7 +74,11 @@ def state_file(policy):
 
 def placeholder(declaration):
     """Return the value an untouched checkout carries instead of a release number."""
-    if declaration.get("format") == "pbxproj" or declaration.get("value") in {"build", "apple-build"}:
+    if declaration.get("value") in {"build", "apple-build"}:
+        # A build counter is an allocation the ledger owns and every build rewrites;
+        # the committed number only has to stay inside the platform's numeric limits.
+        return "1"
+    if declaration.get("format") in {"plist", "pbxproj", "yaml"}:
         return "0.0.0"
     if declaration.get("format") in {"json", "npm-lock", "cargo-lock"}:
         return "0.0.0-state"
