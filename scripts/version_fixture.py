@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # imported as a package member, scripts not on the 
     import version_plan
     import version_state
 
-COUNTERS = {"build", "apple-build"}
+COUNTERS = version_state.COUNTERS
 
 
 def committed_base(root, policy):
@@ -64,26 +64,8 @@ def materialized_inputs(root, policy, base):
     """Return declared inputs carrying a real committed base where a placeholder sits.
 
     A counter keeps its placeholder: only a frozen plan allocates a build number.
-    Only inputs that change are returned.
+    Only inputs that change are returned. The rewrite is the one the state layer
+    performs for a build with no plan, so a fixture and a repository's own build
+    stamp cannot disagree about what a materialised tree looks like.
     """
-    version_plan.validate_policy(policy)
-    version_state.require(
-        version_plan.BASE.fullmatch(str(base)) is not None,
-        "Fixture base must be strict X.Y.Z",
-    )
-    result = {}
-    for declaration in policy["versioning"]["files"]:
-        name = declaration["path"]
-        raw = version_plan._path(Path(root), name).read_bytes()
-        expected = version_state.placeholder(declaration)
-        checked, old = version_plan._edit(raw, declaration, expected)
-        version_state.require(
-            checked == raw and old and all(value == expected for value in old),
-            f"Fixture input must carry the placeholder {expected}: {name}",
-        )
-        if declaration.get("value") in COUNTERS:
-            continue
-        edited, _ = version_plan._edit(raw, declaration, str(base))
-        if edited != raw:
-            result[name] = edited
-    return result
+    return version_state.materialized_inputs(root, policy, base)
