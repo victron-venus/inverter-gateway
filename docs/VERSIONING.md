@@ -351,6 +351,27 @@ local version (`0.0.0+state`) for Python inputs, a semver prerelease
 metadata that accepts only numeric components. A local version is not publishable:
 PyPI must not accept local version identifiers.
 
+### Apple project files
+
+Xcode project metadata is two different types derived from the same authored
+number. `MARKETING_VERSION`, `CFBundleShortVersionString` and an XcodeGen
+`settings.base` mapping take the dotted base (`value: "base"`), while
+`CURRENT_PROJECT_VERSION` and `CFBundleVersion` take the bounded numeric
+projection of the allocated build number (`value: "apple-build"`). Counter
+declarations carry `1` in the committed tree: the number is an allocation the
+ledger owns, `stamp` rewrites it immediately before compilation, and `guard`
+proves the packaged bundle instead. A counter is never derived from the base.
+
+`pbxproj` edits require an exact 24-character configuration UUID in `package` and
+change one numeric assignment inside that configuration only. Structure, quoting
+and ordering are preserved byte for byte, and the editor refuses instead of
+guessing when the UUID names no configuration, the key is absent, the key appears
+more than once, or the value falls outside Apple's numeric limits. A project file
+whose versions are generated from a checked-in XcodeGen `project.yml` declares the
+YAML inputs (`format: "yaml"`, dotted `field`) instead of the generated project, so
+the toolkit never edits generated output; the same refusals apply to a missing,
+duplicated or flow-style YAML key.
+
 `VERSION` is the only file a bump touches, and the preparation PR holds one line:
 
 ```bash
@@ -368,3 +389,30 @@ artifact or OCI label that still carries a placeholder, and publication refuses 
 version carrying a local label. The `release-version-state` branch keeps the plan
 ledger (channel, sequence, source SHA, build counter); it is not a second source
 of the base number.
+
+### Test fixtures
+
+A test that copies committed inputs into a scratch checkout and asks for the base
+version reads the declared manifest, which a single-source tree fills with a
+placeholder; it fails twenty minutes into a post-merge run with
+`Committed base source must contain strict X.Y.Z` instead of at review. Fixtures
+therefore call `scripts/version_fixture.py` instead of hand-rolling the copy. It
+returns data and never writes; the fixture owns its scratch tree:
+
+```python
+import version_fixture
+
+base = version_fixture.committed_base(root, policy)
+inputs = version_fixture.input_bytes(root, policy)  # {path: bytes}
+patched = version_fixture.materialized_inputs(root, policy, base)
+```
+
+`committed_base` returns the authored number when the policy declares
+`version_state` and the declared manifest otherwise, so a fixture never has to
+know which shape it is testing. `input_bytes` reads the authored file **and**
+every declared input, which is the list fixtures get wrong when they enumerate
+paths by hand. `materialized_inputs` returns the inputs rewritten with a real
+base over placeholders, for fixtures that exercise the legacy reader or
+synchronizer; it refuses a checkout that already carries a release number so a
+fixture cannot quietly start from one, and counters keep their placeholder
+because only a frozen plan allocates a build number.
