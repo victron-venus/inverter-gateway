@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import io
 import json
@@ -260,6 +261,58 @@ class VersionStateTests(unittest.TestCase):
         root = self.tree()
         version_state.bump(root, policy(), "1.3.0")
         self.assertFalse(version_state.bump(root, policy(), "1.3.0")[0]["changed"])
+
+    def counter_policy(self):
+        files = [
+            {"path": "pyproject.toml", "format": "toml", "field": "project.version", "value": "package"},
+            {"path": "package.json", "format": "json", "field": "version", "value": "package"},
+            {"path": "src/example/__init__.py", "format": "python", "field": "__version__", "value": "package"},
+            {"path": "Info.plist", "format": "plist", "field": "CFBundleVersion",
+             "value": "apple-build"},
+        ]
+        return policy(files=files)
+
+    def counter_tree(self):
+        root = self.tree()
+        (root / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+            "<key>CFBundleVersion</key><string>1</string></dict></plist>\n"
+        )
+        return root
+
+    def test_materialize_writes_the_authored_base_and_leaves_counters(self):
+        root = self.counter_tree()
+        self.assertEqual(
+            version_state.materialize(root, self.counter_policy()),
+            {
+                "version": "1.2.3",
+                "inputs": ["package.json", "pyproject.toml", "src/example/__init__.py"],
+            },
+        )
+        self.assertIn('version = "1.2.3"', (root / "pyproject.toml").read_text())
+        self.assertEqual(json.loads((root / "package.json").read_text())["version"], "1.2.3")
+        self.assertIn('__version__ = "1.2.3"', (root / "src" / "example" / "__init__.py").read_text())
+        self.assertIn("<string>1</string>", (root / "Info.plist").read_text())
+        self.assertEqual((root / "VERSION").read_text(), "1.2.3\n")
+        self.assertFalse((root / ".release-inputs.json").exists())
+        with self.assertRaisesRegex(version_state.VersionStateError, "placeholder"):
+            version_state.materialize(root, self.counter_policy())
+
+    def test_materialize_refuses_a_tree_that_already_carries_the_base(self):
+        root = self.tree(placeholders=False)
+        with self.assertRaisesRegex(version_state.VersionStateError, "placeholder"):
+            version_state.materialize(root, policy())
+
+    def test_materialize_requires_declared_state(self):
+        with self.assertRaisesRegex(version_state.VersionStateError, "version_state"):
+            version_state.materialize(self.tree(), policy(state=False))
+
+    def test_materialize_is_a_command_of_its_own(self):
+        root = self.counter_tree()
+        (root / ".release-policy.json").write_text(json.dumps(self.counter_policy()) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(version_state.main(["materialize", "--root", str(root)]), 0)
+        self.assertEqual(json.loads(output.getvalue())["version"], "1.2.3")
 
     def test_a_tar_member_with_an_unsafe_path_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
