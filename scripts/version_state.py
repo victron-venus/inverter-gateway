@@ -4,11 +4,6 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
-# Vendored release toolkit; change the toolkit source, then render again.
-# ruff: noqa
-# mypy: ignore-errors
-# pylint: skip-file
-# fmt: off
 """One authored release number, placeholders everywhere else.
 
 A repository that declares top-level `version_state` keeps its release number in
@@ -29,7 +24,11 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-import version_plan
+try:  # scripts on sys.path, the way the workflows run them
+    import version_plan
+except ModuleNotFoundError:  # imported as a package member, scripts not on the path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import version_plan
 
 STATE = "version_state"
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z", re.ASCII)
@@ -93,6 +92,13 @@ def read_authored(root, policy):
     require(VERSION.fullmatch(match.group(2)) is not None,
             "Authored version file must hold strict X.Y.Z")
     return match.group(2)
+
+
+def base_version(root, policy):
+    """Return the base version, from the authored file when one is declared."""
+    if state_file(policy) is not None:
+        return read_authored(root, policy)
+    return version_plan.read_base_version(Path(root), policy)
 
 
 def check(root, policy):

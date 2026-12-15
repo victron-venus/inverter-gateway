@@ -111,7 +111,7 @@ def resolve_version(config: dict, requested: str = "") -> str:
         return requested
     if config.get("version"):
         return base_version(config["version"])
-    state = (config.get("versioning") or {}).get("version_state") or {}
+    state = config.get("version_state") or (config.get("versioning") or {}).get("version_state") or {}
     if state.get("file"):
         authored = (ROOT / state["file"]).read_text().strip()
         if not VERSION.fullmatch(authored):
