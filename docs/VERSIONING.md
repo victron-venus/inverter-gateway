@@ -390,6 +390,34 @@ version carrying a local label. The `release-version-state` branch keeps the pla
 ledger (channel, sequence, source SHA, build counter); it is not a second source
 of the base number.
 
+### Building the committed tree without a plan
+
+A plan exists only inside a release run, but a validation build has to compile the
+same tree, and some compilers refuse a placeholder outright: `inverter-desktop`
+builds a Rust crate whose `src-tauri/build.rs` fails on `0.0.0-state`, so the tree
+that is legitimate by policy was unbuildable outside a release. The sanctioned
+answer is one command, not a per-repository script:
+
+```bash
+python3 scripts/version_state.py materialize
+```
+
+It writes the authored base over every proven placeholder and nothing else: the
+committed placeholder shape is proved first, so it refuses a tree that already
+carries a release and a second run in the same checkout reports rather than
+quietly succeeding; a counter keeps its placeholder because only a frozen plan
+allocates a build number; and it writes no `.release-inputs.json`, because a
+local stamp is not a release receipt. It is a command rather than a documented
+snippet so the rewrite lives where the placeholder rule lives — a repository that
+needs a base for its build calls it and never re-derives which inputs to edit,
+which is the one thing every consumer gets wrong on its own.
+
+The two shapes stay separate: `materialize` carries the authored number a local
+build may use and never allocates an identity, `stamp` writes the frozen plan a
+release publishes. A build that must ship still stamps. A tree with no
+`version_state` has nothing to materialise and the command refuses instead of
+pretending to have done something.
+
 ### Test fixtures
 
 A test that copies committed inputs into a scratch checkout and asks for the base
@@ -415,4 +443,7 @@ paths by hand. `materialized_inputs` returns the inputs rewritten with a real
 base over placeholders, for fixtures that exercise the legacy reader or
 synchronizer; it refuses a checkout that already carries a release number so a
 fixture cannot quietly start from one, and counters keep their placeholder
-because only a frozen plan allocates a build number.
+because only a frozen plan allocates a build number. It returns data for a
+scratch tree; a repository's own build stamp is `version_state.py materialize`,
+which performs the same rewrite over the tree in place. The fixture helper is for
+fixtures, not for a build step that needs the checkout edited.

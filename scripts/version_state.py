@@ -12,6 +12,12 @@ cannot publish: a PEP 440 local version for Python inputs, a semver prerelease f
 npm and Cargo manifests, and a zero base for Apple metadata. `stamp` writes the
 frozen plan identity over those placeholders immediately before compilation, and
 the release build therefore packages the planned version, never the placeholder.
+
+A validation or local build has no frozen plan and may still run a compiler that
+refuses a placeholder — a Rust `build.rs` is the case that exposed this. Such a
+build carries the authored number instead, which is what `materialize` writes: the
+same rewrite as `stamp`, over the same proven placeholders, with counters left
+alone. It is a command so every consumer of the pattern runs one implementation.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ RELEASE = re.compile(
 OCI_LABEL = "org.opencontainers.image.version"
 EVIDENCE = ".release-inputs.json"
 MAX_MEMBER_BYTES = 8_000_000
+COUNTERS = {"build", "apple-build"}
 
 
 class VersionStateError(ValueError):
@@ -129,6 +136,66 @@ def check(root, policy):
     return [{"authored": state_file(policy), "base_version": base, "placeholders": evidence}]
 
 
+def _replace(path, raw, updated):
+    """Write `updated` atomically, refusing a file that changed underneath."""
+    if updated == raw:
+        return
+    temporary = path.with_name(".version-state-" + path.name)
+    try:
+        temporary.write_bytes(updated)
+        require(path.read_bytes() == raw, "Version input changed during write")
+        version_plan.os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def materialized_inputs(root, policy, base):
+    """Return the declared inputs carrying `base` where the commit holds a placeholder.
+
+    A counter keeps its placeholder: only a frozen plan allocates a build number.
+    Only inputs that change are returned, and nothing is written.
+    """
+    version_plan.validate_policy(policy)
+    require(version_plan.BASE.fullmatch(str(base)) is not None,
+            "Build base must be strict X.Y.Z")
+    result = {}
+    for declaration in policy["versioning"]["files"]:
+        name = declaration["path"]
+        raw = version_plan._path(Path(root), name).read_bytes()
+        expected = placeholder(declaration)
+        checked, old = version_plan._edit(raw, declaration, expected)
+        require(checked == raw and len(old) >= 1 and all(value == expected for value in old),
+                f"Committed version input must carry the placeholder {expected}: {name}")
+        if declaration.get("value") in COUNTERS:
+            continue
+        edited, _ = version_plan._edit(raw, declaration, str(base))
+        if edited != raw:
+            result[name] = edited
+    return result
+
+
+def materialize(root, policy):
+    """Write the authored base over the committed placeholders, with no plan.
+
+    A validation or local build carries the number the tree would release rather
+    than a placeholder its compiler or build script refuses. The committed shape
+    is proved first, so this refuses a tree that already carries a release — the
+    committed tree is the only input it accepts, and a second run in the same
+    checkout is a mistake worth reporting rather than a no-op that could leave a
+    planned identity looking materialised. No input evidence is written, because a
+    local stamp is not a release receipt.
+    """
+    root = Path(root).resolve(strict=True)
+    require(state_file(policy) is not None, "A build-time base requires version_state")
+    check(root, policy)
+    base = read_authored(root, policy)
+    inputs = materialized_inputs(root, policy, base)
+    for name, updated in inputs.items():
+        path = version_plan._path(root, name)
+        _replace(path, path.read_bytes(), updated)
+    return {"version": base, "inputs": sorted(inputs)}
+
+
 def bump(root, policy, version):
     """Change the single authored number, leaving every placeholder in place."""
     require(VERSION.fullmatch(version) is not None, "Bumped version must be strict X.Y.Z")
@@ -139,14 +206,7 @@ def bump(root, policy, version):
     match = re.fullmatch(r"(\s*)(\S+)(\s*)", raw.decode())
     require(match is not None, "Authored version file must hold one value")
     updated = (match.group(1) + version + match.group(3)).encode()
-    if updated != raw:
-        temporary = path.with_name(".version-state-" + path.name)
-        try:
-            temporary.write_bytes(updated)
-            require(path.read_bytes() == raw, "Authored version changed during write")
-            version_plan.os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    _replace(path, raw, updated)
     return [
         {
             "path": name,
@@ -297,7 +357,7 @@ def main(argv=None):
     """Run one single-source version command."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "bump", "stamp", "guard"):
+    for name in ("check", "bump", "stamp", "guard", "materialize"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=Path.cwd())
         command.add_argument("--policy", type=Path, default=Path(".release-policy.json"))
@@ -317,6 +377,8 @@ def main(argv=None):
             result = bump(root, policy, options.version)
         elif options.command == "stamp":
             result = stamp(root, policy, options.plan)
+        elif options.command == "materialize":
+            result = materialize(root, policy)
         else:
             result = guard(options.artifacts, options.expect)
         print(json.dumps(result, indent=2))
