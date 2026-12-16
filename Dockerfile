@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for inverter-gateway
 # Stage 1: build
-FROM rust:1.100-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS builder
+FROM rust:1.100-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /app
 
@@ -15,7 +15,7 @@ COPY . .
 RUN touch src/main.rs && cargo build --locked --release
 
 # Stage 2: minimal runtime
-FROM alpine:3.25@sha256:5cae533270ab7301a6d13ec3c452b0c9e5b5072dd042cd66a03b3d870b7ee0f1
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates tini && \
     adduser -D -g '' appuser
 COPY --from=builder /app/target/release/inverter-gateway /usr/local/bin/inverter-gateway
