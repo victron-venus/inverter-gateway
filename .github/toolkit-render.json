@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "venus-os-ci-toolkit/scripts/install_release.py",
-  "revision": "d1dcd6a948c6965481a57a4790cb3188f0465e75",
+  "revision": "6340be591c49134cf3dbf4d00959ef54c6edb6eb",
   "files": {
     ".github/gh/LICENSE": "6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f",
     ".github/gh/release.json": "27a84cf0ffca99b7631c0584ea2cba87a88f37f58f6078a928337578110997e9",
@@ -9,7 +9,7 @@
     ".github/release-tests/test_apply_release_plan.py": "a6b98b3d643d07fb8ad2228d20e0a084fc9844d9601cc7581d6c0d12a334ad24",
     ".github/release-tests/test_assemble_native_container.py": "854094865e287385c75d89cb1848e06e4023d57b9fd082367bdd5e15608fa5ac",
     ".github/release-tests/test_asset_streaming.py": "963c30bd3fedf2f9d03382e91f7da910f465a1a7b278b426013ee63fde49942e",
-    ".github/release-tests/test_async_process.py": "4d3650d17ee6d063549fc10e605fabe00f351dbb8b96a973a91959957b5cbf11",
+    ".github/release-tests/test_async_process.py": "3164d840be8f3204afb49d351b0798c4511a864ebfd707df6a81d021557b6444",
     ".github/release-tests/test_change_scope.py": "57251f7a4a90cbc1ce1a83fe03deada5e75bfd8c1dcd40adec83c8ef24e56c53",
     ".github/release-tests/test_checkout_release_notes.py": "9fcb03598d870f1886ce1966176d6ca4e4f7229305225a396de937076dc9b7a2",
     ".github/release-tests/test_cli_version_paths.py": "399bf4ec12ac044d32a0c499d9d7e05e0134ec73fb2e3c4381c8addce905542e",
@@ -37,7 +37,7 @@
     ".github/requirements-workflow-contracts.txt": "e703144716a72ea91b993b49f9741535dab4c90ee55a69009852da4f70477506",
     ".github/workflow-tests/test_workflow_yaml_contracts.py": "1bf3e07f705fb07d9ec83b1050da4b24f80866e9ec0b770cc7c0c73249346f60",
     ".github/workflows/quality-gate.yml": "32fdf4479efa67f152d138126ef9092a4bd5d988850f884e26936faa9f08ae70",
-    ".github/workflows/release-pipeline.yml": "c67c5b8ea18ca82503d6bf28d942804f067b7d556cb62609b92f64be4869ca43",
+    ".github/workflows/release-pipeline.yml": "e9a19a6c4e88d171954e56d271f96910ebb04ebde3a1870ea6f5353229ff1e0d",
     ".github/workflows/toolkit-drift.yml": "8425d8e7aaa43af7694f5008356653f2bbdba2ba52934bf711204ae25d0065f6",
     ".sonarcloud.properties": "de0afeab0c6a64f72b431017ec9a1953ef34a572eb4061f58538205315c56908",
     "RELEASING.md": "efb4b7ac79f8f2c60f9770ecead62a71fc4a77729bebc38e50cf03bfb97b2edd",
