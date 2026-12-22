@@ -22,6 +22,16 @@
   ],
   "packageRules": [
     {
+      "description": "Hold rustls at 0.23.48. rustls 0.23.49 deprecates every constructor that silently uses the process-default CryptoProvider (ClientConfig::builder(), ServerConfig::builder(), WebPkiServerVerifier::builder()), but the only ring entry point, rustls::crypto::ring::default_provider(), has been deprecated since 0.23.48 with 'no support for post-quantum algorithms'. Naming a non-deprecated provider therefore means migrating this gateway from ring to aws-lc-rs, which changes the TLS backend of a deployed gateway and the pinned rust:1.100-alpine container build (aws-lc-sys needs cmake and perl, which that image does not ship) — a reviewed change of its own, not a grouped lock update. Reproduction: cargo update -p rustls --precise 0.23.49, then cargo clippy --locked --all-targets -- -D warnings fails with 'use of deprecated associated function ... ClientConfig::builder' at vendor/rumqttc-0.25.1/src/tls.rs:94 and src/lib.rs:372, and then at src/mqtt_bridge.rs:410 (WebPkiServerVerifier::builder) and :413, src/tls_policy.rs:144 and the two src/transport.rs test helpers (:158, :415). Cost: this repository stops receiving rustls updates; 0.23.49 carries no advisory fix, only the key-share and server-group preference changes and those deprecations. Lift: migrate the provider to aws-lc-rs (rustls and tokio-rustls features, the four named providers, the vendored rumqttc manifest, Dockerfile build deps), confirm the locked TLS tests and Clippy pass, then delete this rule.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "rustls"
+      ],
+      "allowedVersions": "<0.23.49"
+    },
+    {
       "description": "Hold tracing at 0.1.44. Cargo cannot resolve tracing 0.1.45 into this lock: it conflicts with the syn 3.0.5 that futures-macro 0.3.34 (through futures-util 0.3.34) has already selected, and the artifact step fails with 'failed to select a version for syn which could resolve this conflict'. The failure aborts the whole grouped lock update, so the other four unbounded dependencies in the group never move either, and the fleet run's own artifact qualification goes red. Cost: this repository stops receiving tracing updates; tracing-subscriber 0.3.x continues to move. Lift: run cargo update -p tracing --precise <next-version> locally — when it resolves, delete this rule. Verified with cargo 1.96.1: the other four (tokio 1.55.0, serde 1.0.230, rustls 0.23.49, tracing-subscriber 0.3.24) apply cleanly while tracing stays at 0.1.44, and cargo metadata --locked still succeeds.",
       "matchManagers": [
         "cargo"
