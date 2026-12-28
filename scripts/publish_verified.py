@@ -43,6 +43,7 @@ if __package__:
         source_policy_snapshot,
         validate_manifest,
         validate_run,
+        validate_validation_run,
         verify_evidence,
     )
 else:
@@ -59,6 +60,7 @@ else:
         source_policy_snapshot,
         validate_manifest,
         validate_run,
+        validate_validation_run,
         verify_evidence,
     )
 
@@ -133,17 +135,23 @@ def _validate_legacy_stable_provenance(gh, tag, ref, raw, candidate):
     validate_run(gh, run, info, manifest["source_sha"], manifest["run_attempt"], completed=True)
     verify_evidence(gh, manifest, raw)
     if manifest["channel"] == "stable":
-        if __package__:
-            from .release_versioned import verified_rc
+        plan = manifest.get("version_plan")
+        if isinstance(plan, dict) and plan.get("direct") is True:
+            validate_validation_run(
+                gh, run, original_policy["data"], "stable", direct=True
+            )
         else:
-            from release_versioned import verified_rc
-        _, parent = verified_rc(
-            gh, manifest["derived_from_rc"]["tag"], info, run,
-        )
-        require(
-            parent == manifest["derived_from_rc"],
-            "Final package RC provenance mismatch",
-        )
+            if __package__:
+                from .release_versioned import verified_rc
+            else:
+                from release_versioned import verified_rc
+            _, parent = verified_rc(
+                gh, manifest["derived_from_rc"]["tag"], info, run,
+            )
+            require(
+                parent == manifest["derived_from_rc"],
+                "Final package RC provenance mismatch",
+            )
     return manifest, original_policy
 
 
