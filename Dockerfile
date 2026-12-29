@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for inverter-gateway
 # Stage 1: build
-FROM rust:1.101-alpine@sha256:fe64528d8717657eee4fabfeebf47335ac9e4f3b942008276853e8e0adb12c09 AS builder
+FROM rust:1.101-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /app
 
