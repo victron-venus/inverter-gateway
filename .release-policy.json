@@ -71,7 +71,7 @@
         "field": "version"
       }
     ],
-    "toolkit_revision": "08f11af7a6d14e4a98ea0a70f0ea83fca9798da9",
+    "toolkit_revision": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-server.json"
@@ -79,9 +79,9 @@
   },
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "08f11af7a6d14e4a98ea0a70f0ea83fca9798da9",
+  "toolkit_revision": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6",
   "fuzzing": {
-    "toolkit_ref": "08f11af7a6d14e4a98ea0a70f0ea83fca9798da9"
+    "toolkit_ref": "fce928dafb0fc021d2da097d0b3e9f37fdd231b6"
   },
   "change_scope": {
     "documentation_paths": [
